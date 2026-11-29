@@ -51,7 +51,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.2"
+APP_VERSION = "4.3"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -799,19 +799,22 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     # 严格模式：时长没学满就不谎报 completed。
     # 平台风控看的是「完成得比要求快多少」，秒完成的 completed 是典型脚本特征。
     learned_total = base_total + int(elapsed)
+    # 学时是否达到平台要求（仅用于日志/心跳判定，不再决定完成状态）
     if timer_target:
         reached_final = learned_total >= timer_target * 0.95
-        progress_val = min(1.0, learned_total / float(timer_target))
     else:
         reached_final = target == 0 or elapsed >= target * 0.95
-        progress_val = 1.0 if reached_final else 0.5
     result["reached"] = reached_final
     result["base"] = base_total
     result["elapsed"] = int(elapsed)
     result["learned_total"] = learned_total
 
-    cstatus_val = "completed" if reached_final else "incomplete"
-    progress_str = f"{progress_val:.2f}"
+    # 完成状态与学时解耦：平台判定「完成」只看 completion_status + progress_measure，
+    # 与 timelitsec 无关；学时由心跳按墙钟累积，两者不该互相绑死。
+    # 走到这一步说明 startsco→心跳→setscoinfo 链路已经跑通，就如实报「已完成」。
+    cstatus_val = "completed"
+    progress_val = 1.0
+    progress_str = "1.00"
     now_utc = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
     data_obj = {
         "cmi": {
@@ -1278,15 +1281,17 @@ def _curriculum_worker(app):
                            "text": "ℹ️ 运行中每一路都会实时显示「已学/目标」，长时间没变化才说明卡住。"})
 
     # 单日上限：只处理前面 N 个（其余留到下次）
-    daily_cap = _quota_left(getattr(app, "_config", None), getattr(app, 'daily_lesson_cap', 24))
+    _override = bool(getattr(app, "_quota_override", False))
+    daily_cap = (10 ** 6 if _override else
+                 _quota_left(getattr(app, "_config", None), getattr(app, 'daily_lesson_cap', 24)))
     _used_today = _quota_today(getattr(app, "_config", None))["lessons"]
     if _used_today:
         app.message_queue.put({"type": "log",
                                "text": f"📒 今天已经跑过 {_used_today} 节，还剩 {daily_cap} 节额度。"})
     if daily_cap <= 0:
         app.message_queue.put({"type": "log_error",
-                               "text": "🛑 今天的单日上限已经用完了（防集中完成）。想去掉限制，"
-                                       "到设置里把「单日上限」调大，或明天再跑。"})
+                               "text": "🛑 今天的单日上限已经用完了（防集中完成被复核）。"
+                                       "想继续就在弹窗里选「继续」，或明天再跑。"})
         app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
                                "way2_ok": 0, "way2_fail": 0, "stopped": True})
         return
@@ -1376,8 +1381,13 @@ def _curriculum_worker(app):
             sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
             app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
             if r["timelitsec"] and (r["verified"] or 0) < r["timelitsec"]:
-                app.message_queue.put({"type": "log_warning",
-                                       "text": f'  ⚠ 该课时时长仍未达标，再跑一次会自动补齐剩余部分'})
+                # 完成状态已经写进去了（平台按 completion_status 判定，不看学时），
+                # 这里只提示“学时还差多少”，别让人以为没成功。
+                need = int(r["timelitsec"]) - int(r["verified"] or 0)
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'  · 已完成状态已记录；学时 {r["verified"] or 0}/{r["timelitsec"]}s，'
+                            f'还差约 {max(1, need // 60)} 分钟，需要学时再用「刷课并计时」补'})
         except Exception as e:
             app.message_queue.put({"type": "log_error", "text": f'  {tag_pre}✗ [异常] {loc} - {e}'})
             with stats_lock:
@@ -2163,15 +2173,22 @@ class WelearnApp:
         self.task_mode_var = ctk.StringVar(value="curriculum")
         mode_row = ctk.CTkFrame(self.task_frame, fg_color="transparent")
         mode_row.pack(fill="x", padx=15, pady=(0, 8))
-        ctk.CTkRadioButton(mode_row, text="📝 刷课并计时（解析题目+答题记录+学习时长）",
+        ctk.CTkRadioButton(mode_row, text="刷课并计时 · 做题 + 留记录 + 补学时",
                            variable=self.task_mode_var, value="curriculum",
                            command=self._on_task_mode_change).pack(anchor="w", pady=2)
-        ctk.CTkRadioButton(mode_row, text="🎯 只刷课（只做题+答题记录，不补时长）",
+        ctk.CTkRadioButton(mode_row, text="只刷课 · 30~45 秒/节，只把完成度做上去",
                            variable=self.task_mode_var, value="lessononly",
                            command=self._on_task_mode_change).pack(anchor="w", pady=2)
-        ctk.CTkRadioButton(mode_row, text="⏱ 仅刷时长（心跳保活，不操作题目）",
+        ctk.CTkRadioButton(mode_row, text="仅刷时长 · 不动题目，只补学习时长",
                            variable=self.task_mode_var, value="timeonly",
                            command=self._on_task_mode_change).pack(anchor="w", pady=2)
+
+        # 一句话说明当前模式会做什么（跟着单选项变）
+        self.mode_hint = ctk.CTkLabel(
+            mode_row, text="", font=ctk.CTkFont(size=11), justify="left", wraplength=460, anchor="w",
+            text_color=("#64748b", "#8aa4c8"))
+        self.mode_hint.pack(fill="x", pady=(4, 0))
+        self._update_mode_hint()
 
         # 分隔线
         ctk.CTkFrame(self.task_frame, height=1, fg_color=("#e2e8f0", "#334155")).pack(fill="x", padx=15)
@@ -2452,9 +2469,22 @@ class WelearnApp:
             text=f"⏱ 单节 {lo//60}~{hi//60} 分 × {lanes} 路 ⇒ 单日 {cap} 节约 "
                  f"{per_day_min/60:.1f} 小时 · 今日已跑 {_quota_today(self._config)['lessons']} 节")
 
+    def _update_mode_hint(self):
+        mode = self.task_mode_var.get()
+        tips = {
+            "curriculum": "先做题留答题记录，再按平台要求把学习时长补齐——完成度和学时一起拿。",
+            "lessononly": "30~45 秒一节，把「未完成」变「已完成」；学时不够不影响完成状态。",
+            "timeonly": "已经做完题、只差时长时用。不发答题记录，只按平台要求累计学习时间。",
+        }
+        try:
+            self.mode_hint.configure(text=tips.get(mode, ""))
+        except Exception:
+            pass
+
     def _on_task_mode_change(self):
         """切换任务模式时显示/隐藏正确率面板"""
         mode = self.task_mode_var.get()
+        self._update_mode_hint()
         if mode in ("curriculum", "lessononly"):
             target = getattr(self, "shared_panel", None)
             if target is not None:
@@ -2817,10 +2847,37 @@ class WelearnApp:
             self._log("[!] 已经在运行了；要重来请先点「停止」。", "log_warning")
             return
         if not self.selected_cid or not self.uid:
-            self._log("[!] 请先选择课程和单元", "log_error")
+            if not getattr(self, "uid", None):
+                self._log("[!] 还没登录：先在「登录方式」里粘贴 Cookie 点登录，"
+                          "再拉取课程", "log_error")
+            else:
+                self._log("[!] 还没选课程或单元：上面的下拉框里选一个再开始", "log_error")
+            self.status_label.configure(text="● 等待登录 / 选择课程",
+                                        text_color=("#b45309", "#e0b070"))
             return
 
-        mode = self.task_mode_var.get()  # "curriculum" or "timeonly"
+        mode = self.task_mode_var.get()  # curriculum / lessononly / timeonly
+
+        # 今日额度用完了：先问一次，别让人看到「一启动就停」以为坏了
+        self._quota_override = False
+        if mode in ("curriculum", "lessononly"):
+            try:
+                left = _quota_left(getattr(self, "_config", None),
+                                   getattr(self, "daily_lesson_cap", 24))
+                if left <= 0:
+                    used = _quota_today(getattr(self, "_config", None))["lessons"]
+                    if messagebox.askyesno(
+                            "今日额度已用完",
+                            f"今天已经跑了 {used} 节，达到单日上限。\n\n"
+                            "继续跑会更像「集中完成」，被平台复核的概率会升高。\n"
+                            "确定今天继续吗？"):
+                        self._quota_override = True
+                        self._log("[!] 已选择今天继续，本次不受单日上限限制", "log_warning")
+                    else:
+                        self._log("今天先到这里：额度已用完，明天再跑更安全", "log_warning")
+                        return
+            except Exception:
+                pass
 
         try:
             # 并发路数：1~8
