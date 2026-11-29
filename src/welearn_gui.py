@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Welearn 刷课工具 GUI v3.5
+Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
 v3.2: 新增题目解析和答题记录提交功能。
 v3.3: 修复章节学习时长为0的bug，刷课模式支持多线程并发+真实学习时长。
 v3.4: 修复刷时长模式心跳未触发导致时长不增长的bug。
 v3.5: 修复最后一项卡住问题(join超时类型错误)、停止按钮即时响应(分段sleep+轮询join)、增强日志输出。
+v4.2: 版本号单一来源（APP_VERSION）+ 打包产物带版本号 + 审计收敛
 v4.1: 渐变圆角进度条（PIL 渲染）+ 状态配色（正常青蓝紫/等待琥珀/中断砖红/完成青绿）+ 节数刻度
 v4.0: 进度区重做（总览卡+每路进度条+结果对账）+ 只刷课模式
 v3.9: 题目解析补全（et-blank 全部 4 种写法）+ 单节上限 + 实时进度
@@ -17,6 +18,43 @@ v3.6: 按平台协议重写核心——自适应补齐课时时长、边学边�
 
 import re
 import sys
+
+# ═══ 单实例锁：同机只允许一个窗口，否则两个进程同账号会互相顶掉 studyTicket ═══
+_SINGLETON_PORT = 47821
+_singleton_sock = None
+
+
+def acquire_singleton():
+    """占用一个本地端口当锁；占不到说明已有一个实例在跑。"""
+    global _singleton_sock
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", _SINGLETON_PORT))
+        s.listen(1)
+        _singleton_sock = s
+        return True
+    except OSError:
+        s.close()
+        return False
+
+
+def release_singleton():
+    global _singleton_sock
+    if _singleton_sock is not None:
+        try:
+            _singleton_sock.close()
+        except Exception:
+            pass
+        _singleton_sock = None
+
+
+# ═══ 版本号：全项目唯一来源 ═══
+# 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
+APP_VERSION = "4.2"
+VERSION_TAG = "v" + APP_VERSION
+APP_NAME_ZH = "Welearn 刷课工具"
+APP_NAME_EN = "Welearn Tool"
 import json
 import time
 import queue
@@ -676,7 +714,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                f"?cid={cid}&classid={classid}&sco={scoid}")
     result = {"way1": False, "way2": False, "questions": 0, "target": int(learntime or 0),
               "timelitsec": 0, "verified": None, "stopped": False, "note": "",
-              "reached": False, "elapsed": 0, "learned_total": 0, "capped": False}
+              "reached": False, "elapsed": 0, "learned_total": 0, "capped": False,
+              "base": 0}
 
     # ── 0. 解析课件题目（失败不阻塞）──
     questions = []
@@ -767,6 +806,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         reached_final = target == 0 or elapsed >= target * 0.95
         progress_val = 1.0 if reached_final else 0.5
     result["reached"] = reached_final
+    result["base"] = base_total
     result["elapsed"] = int(elapsed)
     result["learned_total"] = learned_total
 
@@ -849,17 +889,17 @@ def welearn_time_init(session, cid, uid, scoid):
                         data={'action': 'getscoinfo_v7', 'uid': uid, 'cid': cid, 'scoid': scoid},
                         headers=_build_headers(ref), timeout=15)
 
-    if '学习数据不正确' in resp.text:
+    if '学习数据不正确' in _text(resp):
         session.post(AJAX_SCO_URL,
                      data={'action': 'startsco160928', 'uid': uid, 'cid': cid, 'scoid': scoid},
                      headers=_build_headers(ref), timeout=15)
         resp = session.post(AJAX_SCO_URL,
                             data={'action': 'getscoinfo_v7', 'uid': uid, 'cid': cid, 'scoid': scoid},
                             headers=_build_headers(ref), timeout=15)
-        if '学习数据不正确' in resp.text:
+        if '学习数据不正确' in _text(resp):
             return None
 
-    back = json.loads(resp.text)['comment']
+    back = json.loads(_text(resp))['comment']
     if 'cmi' in back:
         cmi = json.loads(back)['cmi']
         return {
@@ -1238,7 +1278,18 @@ def _curriculum_worker(app):
                            "text": "ℹ️ 运行中每一路都会实时显示「已学/目标」，长时间没变化才说明卡住。"})
 
     # 单日上限：只处理前面 N 个（其余留到下次）
-    daily_cap = int(getattr(app, 'daily_lesson_cap', 24) or 24)
+    daily_cap = _quota_left(getattr(app, "_config", None), getattr(app, 'daily_lesson_cap', 24))
+    _used_today = _quota_today(getattr(app, "_config", None))["lessons"]
+    if _used_today:
+        app.message_queue.put({"type": "log",
+                               "text": f"📒 今天已经跑过 {_used_today} 节，还剩 {daily_cap} 节额度。"})
+    if daily_cap <= 0:
+        app.message_queue.put({"type": "log_error",
+                               "text": "🛑 今天的单日上限已经用完了（防集中完成）。想去掉限制，"
+                                       "到设置里把「单日上限」调大，或明天再跑。"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
+        return
     if total > daily_cap:
         app.message_queue.put({"type": "log_warning",
                                "text": f"⚠ 本次只处理前 {daily_cap} 个（单日上限），其余请明天再跑，"
@@ -1302,6 +1353,18 @@ def _curriculum_worker(app):
             with stats_lock:
                 counters["way1_ok" if r["way1"] else "way1_fail"] += 1
                 counters["way2_ok" if r["way2"] else "way2_fail"] += 1
+
+            # 记账：真入账的节数与时长的跨运行累计（用于单日上限）
+            try:
+                if r["way1"] or r["way2"]:
+                    _q = _quota_add(getattr(app, "_config", None), lessons=1,
+                                    seconds=int(r.get("learned_total") or 0))
+                    if _q["lessons"] % 5 == 0:
+                        app.message_queue.put({"type": "log",
+                                               "text": f'📒 今日累计 {_q["lessons"]} 节 / '
+                                                       f'{_q["seconds"] // 60} 分钟'})
+            except Exception:
+                pass
 
             detail = f'目标{r["target"]}s'
             if r["timelitsec"]:
@@ -1498,15 +1561,15 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
             time.sleep(_rand_delay(1.0, 0.15))
             elapsed += 1
             if elapsed >= next_hb:
-                welearn_time_heartbeat(app.session, cid, uid, scoid, str(elapsed),
+                welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
                                        str(init_total + elapsed))
                 hb_count += 1
                 next_hb = elapsed + random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
 
-        welearn_time_heartbeat(app.session, cid, uid, scoid, str(elapsed),
+        welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
                                str(init_total + elapsed))
         hb_count += 1
-        ok = welearn_time_finalize(app.session, cid, uid, scoid,
+        ok = welearn_time_finalize(session, cid, uid, scoid,
                                    cmi.get('progress', '100'), cmi.get('crate', '0'),
                                    cmi.get('cstatus', 'completed'),
                                    str(elapsed), str(init_total + elapsed))
@@ -1530,6 +1593,46 @@ def _load_config():
     except Exception:
         pass
     return {}
+
+def _quota_today(cfg):
+    """取当天的累计账本；跨天自动归零。"""
+    today = time.strftime("%Y-%m-%d")
+    q = (cfg or {}).get("daily_quota") or {}
+    if q.get("date") != today:
+        return {"date": today, "lessons": 0, "seconds": 0}
+    return {"date": today, "lessons": int(q.get("lessons") or 0),
+            "seconds": int(q.get("seconds") or 0)}
+
+
+_QUOTA_LOCK = threading.Lock()
+
+
+def _quota_add(cfg, lessons=0, seconds=0):
+    """记一笔并落盘，返回最新账本（多路并发要串行，否则读-改-写丢更新）。"""
+    with _QUOTA_LOCK:
+        return _quota_add_locked(cfg, lessons, seconds)
+
+
+def _quota_add_locked(cfg, lessons=0, seconds=0):
+    q = _quota_today(cfg)
+    q["lessons"] += int(lessons)
+    q["seconds"] += int(seconds)
+    try:
+        cfg["daily_quota"] = q
+        _save_config(cfg)
+    except Exception:
+        pass
+    return q
+
+
+def _quota_left(cfg, cap):
+    """今天还能跑几节。"""
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError):
+        cap = 24
+    return max(0, cap - _quota_today(cfg)["lessons"])
+
 
 def _save_config(cfg):
     """保存持久化配置"""
@@ -1584,7 +1687,7 @@ class WelearnApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("Welearn 刷课工具 v4.1")
+        self.root.title(f"{APP_NAME_ZH} {VERSION_TAG}")
         self.root.geometry("1060x700")
         self.root.minsize(960, 640)
 
@@ -1874,7 +1977,7 @@ class WelearnApp:
         bottom_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         bottom_frame.pack(side="bottom", fill="x", padx=15, pady=(4, 10))
         ctk.CTkFrame(bottom_frame, height=1, fg_color=("#30363d", "#21262d")).pack(fill="x", pady=(0, 6))
-        ctk.CTkLabel(bottom_frame, text="v4.1 · 免费开源",
+        ctk.CTkLabel(bottom_frame, text=f"{VERSION_TAG} · 免费开源",
                      font=ctk.CTkFont(size=9),
                      text_color=("#484f58", "#484f58")).pack(anchor="w")
 
@@ -2218,6 +2321,11 @@ class WelearnApp:
         # 结束后的对账卡（默认隐藏）
         self.result_card = ctk.CTkFrame(progress_frame, corner_radius=10,
                                         fg_color=("#eef6fb", "#0f2434"))
+        self.result_retry = ctk.CTkButton(
+            self.result_card, text="↻ 重跑未完成的节", height=26, width=150,
+            corner_radius=6, font=ctk.CTkFont(size=11),
+            fg_color=("#3f6ee0", "#2f5bd0"), hover_color=("#3560cc", "#3d6ee6"),
+            command=self._retry_unfinished)
         self.result_title = ctk.CTkLabel(self.result_card, text="本次运行完成",
                                          font=ctk.CTkFont(size=12, weight="bold"),
                                          text_color=("#1b2a4a", "#e9f1ff"))
@@ -2341,7 +2449,8 @@ class WelearnApp:
             extra = f"，另加每 {self.cooldown_every} 节约 {self.cooldown_range[0]//60}~" \
                     f"{self.cooldown_range[1]//60} 分钟休息"
         self.estimate_label.configure(
-            text=f"⏱ 单节 {lo//60}~{hi//60} 分 × {lanes} 路 ⇒ 单日 {cap} 节约 {per_day_min/60:.1f} 小时")
+            text=f"⏱ 单节 {lo//60}~{hi//60} 分 × {lanes} 路 ⇒ 单日 {cap} 节约 "
+                 f"{per_day_min/60:.1f} 小时 · 今日已跑 {_quota_today(self._config)['lessons']} 节")
 
     def _on_task_mode_change(self):
         """切换任务模式时显示/隐藏正确率面板"""
@@ -2525,8 +2634,11 @@ class WelearnApp:
         # 关于
         ctk.CTkLabel(container, text="关于",
                      font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=20, pady=(10, 8))
-        ctk.CTkLabel(container, text="当前版本: v3.5",
+        ctk.CTkLabel(container, text=f"当前版本: {VERSION_TAG}",
                      font=ctk.CTkFont(size=14), text_color="gray").pack(anchor="w", padx=20, pady=2)
+        ctk.CTkLabel(container, text=f"更新通道: GitHub · {APP_VERSION} · 免费开源",
+                     font=ctk.CTkFont(size=12), text_color=("#94a3b8", "#64748b")
+                     ).pack(anchor="w", padx=20, pady=(0, 2))
         self.github_link = ctk.CTkButton(container, text="项目主页: github.com/xuebi0218/welearn-gui",
                                           font=ctk.CTkFont(size=13), fg_color="transparent",
                                           text_color="#3498db", hover_color=("gray80", "gray30"),
@@ -2701,6 +2813,9 @@ class WelearnApp:
         threading.Thread(target=thread_refresh_courses, args=(self,), daemon=True).start()
 
     def _on_start_task(self):
+        if getattr(self, "running", False):
+            self._log("[!] 已经在运行了；要重来请先点「停止」。", "log_warning")
+            return
         if not self.selected_cid or not self.uid:
             self._log("[!] 请先选择课程和单元", "log_error")
             return
@@ -2826,8 +2941,15 @@ class WelearnApp:
             # 只刷课：不补时长，只给到"平台肯收"的最小在线时间
             self.curriculum_duration = [30, 45]
         self.task_progress_bar.set(0, animate=False)
+        self._task_total = 0
         if hasattr(self, "_lane_state"):
             self._lane_state.clear()
+            for _w in list(getattr(self, "lane_rows", {}).values()):
+                try:
+                    _w["row"].destroy()
+                except Exception:
+                    pass
+            self.lane_rows.clear()
             self._render_lanes()
         self.task_stats_label.configure(text="")
 
@@ -2859,6 +2981,7 @@ class WelearnApp:
         if self.running:
             self._log("[!] 任务运行中，请先点击底部「停止」按钮等待任务结束，再关闭窗口", "log_warning")
             return
+        release_singleton()
         self.root.destroy()
 
     def _on_stop(self):
@@ -2896,7 +3019,7 @@ class WelearnApp:
                 timeout=10)
             if resp.status_code == 200:
                 latest = resp.json()["tag_name"]
-                self._log(f"最新版本: {latest}，当前: v4.1")
+                self._log(f"最新版本: {latest}，当前: {VERSION_TAG}")
             else:
                 self._log("GitHub 仓库尚未设置，无法检查更新", "log_warning")
         except Exception:
@@ -2910,7 +3033,8 @@ class WelearnApp:
                   "settings": ("⚙️  设置", "⚙️  Settings")}
         for key, (zh, en) in labels.items():
             self.nav_buttons[key].configure(text=zh if self.lang == "zh" else en)
-        self.root.title("Welearn 刷课工具 v4.1" if self.lang == "zh" else "Welearn Tool v4.1")
+        self.root.title(f"{APP_NAME_ZH} {VERSION_TAG}" if self.lang == "zh"
+                        else f"{APP_NAME_EN} {VERSION_TAG}")
 
     def _show_disclaimer(self):
         dialog = ctk.CTkToplevel(self.root)
@@ -2927,7 +3051,7 @@ class WelearnApp:
 
         ctk.CTkLabel(dialog, text="Welearn 刷课工具",
                      font=ctk.CTkFont(size=20, weight="bold")).pack(pady=(25, 5))
-        ctk.CTkLabel(dialog, text="v4.1 · 免费开源", text_color="gray").pack(pady=(0, 20))
+        ctk.CTkLabel(dialog, text=f"{VERSION_TAG} · 免费开源", text_color="gray").pack(pady=(0, 20))
         ctk.CTkFrame(dialog, height=1, fg_color="gray").pack(fill="x", padx=40, pady=(0, 15))
 
         ctk.CTkLabel(dialog, text="本软件完全免费，仅供学习交流使用。\n\n"
@@ -3029,6 +3153,7 @@ class WelearnApp:
             self._refresh_stat_line()
         elif t == "progress":
             current, total = msg["current"], msg["total"]
+            self._task_total = total
             remaining = total - current
             ratio = current / total if total > 0 else 0
             self.task_progress_bar.set(ratio)
@@ -3071,6 +3196,25 @@ class WelearnApp:
             else:
                 self._log("─" * 55)
                 self._log(f"🎉 刷时长全部完成！错误 {msg['errors']} 个", "log_success")
+            try:
+                self.prog_badge.configure(
+                    text="已停止" if msg["stopped"] else "已完成",
+                    text_color=("#b45309", "#e0b070"))
+                earned = int(getattr(self, "_earned_sec", 0))
+                mm, ss = divmod(earned, 60)
+                self.result_card.pack(fill="x", padx=14, pady=(0, 10), before=self.lane_area)
+                self.result_title.configure(
+                    text="刷时长已停止" if msg["stopped"] else "刷时长完成")
+                self.result_big.configure(text=f"{mm:02d}:{ss:02d}")
+                self.result_sub.configure(
+                    text=f"本次入账 {earned}s · 错误 {msg['errors']} 个")
+                self.result_hint.configure(
+                    text="时长按心跳墙钟累加，已逐节回读校验" if not msg["errors"]
+                    else "有失败项：日志里看具体课时，可重跑")
+                self.result_retry.pack_forget()
+                self._refresh_scrollregion()
+            except Exception:
+                pass
             self._set_running(False, "就绪")
 
     def _scroll_to_progress(self):
@@ -3117,6 +3261,11 @@ class WelearnApp:
                 self.result_hint.configure(text="时长已回读校验，日志里可逐节核对")
             else:
                 self.result_hint.configure(text="本次没有产生提交")
+
+            if fail_n:
+                self.result_retry.pack(anchor="w", padx=14, pady=(2, 10))
+            else:
+                self.result_retry.pack_forget()
             self.prog_badge.configure(text="已停止" if stopped else "已完成",
                                       text_color=("#b45309", "#e0b070"))
         except Exception as e:
@@ -3124,6 +3273,20 @@ class WelearnApp:
                 self._log(f"[界面] 结果卡渲染异常: {e}", "log_error")
             except Exception:
                 pass
+
+    def _retry_unfinished(self):
+        """结果卡上的重跑按钮：未完成的节会被重新采集，已有的会自动跳过。"""
+        try:
+            import tkinter.messagebox as mb
+        except Exception:
+            mb = None
+        if getattr(self, "running", False):
+            return
+        if mb and not mb.askyesno("重跑未完成的节",
+                                  "会重新采集「未完成」的小节再跑一遍，已完成的不动。\n"
+                                  "继续吗？"):
+            return
+        self._on_start_task()
 
     def _populate_course_menu(self):
         values = [f'{c["per"]:>3}% {c["name"]}' for c in self.courses]
@@ -3147,5 +3310,15 @@ class WelearnApp:
 
 # ── 入口 ───────────────────────────────────────────────
 if __name__ == "__main__":
+    if not acquire_singleton():
+        try:
+            import tkinter.messagebox as mb
+            mb.showwarning("WeLearn 学习助手",
+                           "已经有一个窗口在运行了。\n\n"
+                           "同一台电脑同时开两个会互相顶掉学习票据，"
+                           "导致时长记不上，所以这里直接拦住。")
+        except Exception:
+            pass
+        sys.exit(0)
     app = WelearnApp()
     app.run()
