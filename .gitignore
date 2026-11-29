@@ -45,3 +45,7 @@ out.log
 tools/cookie.txt
 tools/*.txt
 !tools/README.md
+
+tools/_run.*
+tools/_scroll.log
+tools/_build.log
