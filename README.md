@@ -59,7 +59,11 @@ Pillow>=9.0
 
 ### 方式一：下载 exe（推荐）
 
-从 [Releases](../../releases) 下载 `WelearnGUI.exe`，双击运行。
+**点这里直接到最新版，不用自己找版本号：[下载最新版 exe](https://github.com/xuebi0218/welearn-gui/releases/latest)**
+
+进去在页面下方的 Assets 里点 `WelearnGUI-v4.x.exe`（30 MB 左右），下载完双击就能跑。
+
+> 别下 `Source code.zip`，那是源码不是程序，下错了会解压出一堆文件夹。
 
 ### 方式二：源码运行
 
@@ -81,7 +85,6 @@ python src/welearn_gui.py
 **群号 827947392**
 
 <img src="docs/qq_group.jpg" width="280" alt="交流群二维码">
-
 > 小红书、B 站上的教程视频里不展示群号（平台判站外导流），要加群请从本页进入。
 
 ## 常见问题
