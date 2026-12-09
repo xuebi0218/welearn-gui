@@ -85,7 +85,6 @@ python src/welearn_gui.py
 **群号 827947392**
 
 <img src="docs/qq_group.jpg" width="280" alt="交流群二维码">
-> 小红书、B 站上的教程视频里不展示群号（平台判站外导流），要加群请从本页进入。
 
 ## 常见问题
 
