@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.5"
+APP_VERSION = "4.6"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -2145,9 +2145,9 @@ class WelearnApp:
         self.preset_label.pack(side="right")
 
         for line in (
-            "· 平台按真实在线时长计学时（单节通常 18 分钟）：学时压不了，只能靠并行摊薄墙钟",
-            "· 并行 = 几节课同时进行，每节仍学满平台要求；总时长 ÷ 路数 = 你实际要等的时间",
-            "· 集中完成最容易被复核：默认 3 路 + 单日上限 + 每 4 节短休 + 每 12 节长休",
+            "· 平台记两笔账：①这节课有没有「完成」的勾 ②你到底学了多久",
+            "· 勾是提交时给的，好拿；学时是它自己数秒数，你报多少它都不认",
+            "· 但它允许几节课同时上，所以「同时开几路」是把总时间摊薄的唯一办法",
         ):
             ctk.CTkLabel(self.risk_frame, text=line, font=ctk.CTkFont(size=11),
                          justify="left", wraplength=380,
@@ -2163,6 +2163,12 @@ class WelearnApp:
         self.preset_seg.set("安全（推荐）")
         ctk.CTkLabel(preset_row, text="  并行 = 多开",
                      font=ctk.CTkFont(size=10), text_color=("#92400e", "#a08a63")).pack(side="left")
+
+        # 当前档的白话说明（原来 note 字段写了却从没显示过，等于死数据）
+        self.preset_note = ctk.CTkLabel(self.risk_frame, text="", font=ctk.CTkFont(size=11),
+                                        justify="left", wraplength=620,
+                                        text_color=("#78350f", "#c9b48a"))
+        self.preset_note.pack(anchor="w", padx=15, pady=(0, 2))
 
         self.estimate_label = ctk.CTkLabel(self.risk_frame, text="", font=ctk.CTkFont(size=11),
                                            justify="left", wraplength=620,
@@ -2481,22 +2487,26 @@ class WelearnApp:
 
         # ── 日志已移至侧边栏 ──
 
-    # v4.4：预设的时长全部对齐平台 timelitsec（实测 1080s），
-    # 不再用 600~900s 这种"比平台要求短"的下限——那会让日终批处理的学时审计必然对不上。
-    # 真正的加速只来自「并行路数」，不来自「每节少学几分钟」。
+    # v4.5：平台对每节的要求是 timelitsec=1800 秒（30 分钟，三课 16 节样本实测一致）。
+    # 但「完成」这个勾由 setscoinfo 的 completion_status 决定，与学时是两笔独立的账：
+    #   勾 = 交了就有；学时 = 服务端自己数秒数，客户端报多少都不认。
+    # 所以三档的差别就是「学时补多少」——补满最稳但最慢，这就是让用户自己权衡的那根杠杆。
     PRESETS = {
         "安全（推荐）": dict(rate=(80, 92), dur=(1800, 1800), cooldown_every=4,
                          cooldown=(400, 900), cap=24, lanes=3,
                          big_break_every=12, big_break=(1800, 3600),
-                         note="3 路并行，每节按平台要求学满 30 分钟；每 4 节短休、每 12 节长休，单日最多 24 节。"),
-        "标准": dict(rate=(75, 90), dur=(1800, 1800), cooldown_every=6,
+                         note="每节真学 30 分钟，跟上课一样。学时账目对得上，最不容易被清。"
+                              "代价是慢：139 节的课要跑 3 天。"),
+        "标准": dict(rate=(75, 90), dur=(1200, 1200), cooldown_every=6,
                    cooldown=(120, 300), cap=36, lanes=4,
                    big_break_every=18, big_break=(1200, 2400),
-                   note="4 路并行，节奏略快；每节仍学满平台要求，单日最多 36 节。"),
-        "极速（不推荐）": dict(rate=(70, 85), dur=(1800, 1800), cooldown_every=8,
+                   note="每节 20 分钟，后 10 分钟不补。「完成」的勾照样拿到，但学时短一截。"
+                        "快 1.5 倍，风险中等。"),
+        "极速（不推荐）": dict(rate=(70, 85), dur=(600, 600), cooldown_every=8,
                         cooldown=(60, 180), cap=999, lanes=6,
                         big_break_every=0, big_break=(0, 0),
-                        note="⚠ 6 路 + 每节学时不足平台要求；隔天批处理大概率把完成状态打回。仅救急用。"),
+                        note="每节 10 分钟，只求勾上「已完成」。学时明显不够，"
+                             "被老师抽查或批处理清掉的风险最高。赶截止日期才用。"),
     }
 
     def _on_preset_change(self, choice):
@@ -2532,6 +2542,10 @@ class WelearnApp:
         self.threads_entry.insert(0, str(p.get("lanes", 4)))
 
         self.preset_label.configure(text=f"当前：{choice}")
+        try:
+            self.preset_note.configure(text=p.get("note", ""))
+        except Exception:
+            pass
         self._update_estimate()
         # 记住这次选的档，下次开窗直接用它（否则每次回落到默认，参数和标签会对不上）
         try:
