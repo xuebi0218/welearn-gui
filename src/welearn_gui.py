@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.4"
+APP_VERSION = "4.5"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -610,7 +610,7 @@ def welearn_get_lessons(session, cid, uid, unitidx, classid):
 
 
 # ── 时长策略 ─────────────────────────────────────────
-# 平台每个课时都带 timelitsec（要求学习的秒数，实测常见 1080s = 18min），
+# 平台每个课时都带 timelitsec（要求学习的秒数）。v4.5 实测 12 节样本恒为 1800s = 30min，
 # 并回传 useSeconds（该课时已累计的有效时长）。脚本按"缺口"补齐，而不是固定 60~120s，
 # 这样既不会因为"90 秒干完 18 分钟的活"被时钟流速校验命中，也不浪费多余时间。
 # v4.4：心跳节奏重做。
@@ -636,7 +636,7 @@ def _next_hb_gap(hb_count=0):
 
 
 def _last_json(body):
-    """响应可能形如 {"ret":-1}{"ret":0,"timelitsec":1080,...}（两段拼接），
+    """响应可能形如 {"ret":-1}{"ret":0,"timelitsec":1800,...}（两段拼接），
     取最后一段可解析的 JSON 对象；解析失败返回 {}。"""
     body = (body or "").strip()
     idx = body.rfind('{"ret"')
@@ -1509,7 +1509,7 @@ def _curriculum_worker(app):
             app.message_queue.put({
                 "type": "log",
                 "text": f'   补法：用「刷课并计时」再跑一趟，按每节 {max(1, miss // max(1, gap_stat["lessons"]) // 60)} '
-                        f'分钟补；或明天跑 {max(1, miss // 1080)} 节即可补齐'})
+                        f'分钟补；或明天跑 {max(1, miss // 1800)} 节即可补齐'})
 
     app.message_queue.put({"type": "curriculum_complete",
                            "way1_ok": counters["way1_ok"], "way1_fail": counters["way1_fail"],
@@ -1811,7 +1811,8 @@ class WelearnApp:
         self.cooldown_range = (400, 900)
         self.big_break_every = 12          # v4.4：每 N 节来一次长休息
         self.big_break_range = (1800, 3600)
-        self.lesson_cap = 1200           # 单节最多学多久（秒），0=不设上限
+        self.lesson_cap = 1800           # 单节最多学多久（秒），0=不设上限；平台 timelitsec 实测 1800，
+                                         # 设小于 1800 会导致本节永远补不满，T+1 被回滚
 
         self._build_sidebar()
         self._build_content()
@@ -1843,6 +1844,9 @@ class WelearnApp:
 
     def _on_cap_change(self, choice):
         self.lesson_cap = 0 if choice == "不设上限" else int(choice.split()[0]) * 60
+        if 0 < self.lesson_cap < 1800:
+            self._log(f"[!] 单节上限 {self.lesson_cap // 60} 分钟 < 平台要求的 30 分钟："
+                      f"本节会补不满，剩下的留到下次接着补", "log_warning")
         self._save_prefs()
 
     def _refresh_stat_line(self):
@@ -2304,7 +2308,7 @@ class WelearnApp:
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 8))
 
         ctk.CTkLabel(shared_panel,
-                     text="课时时长 = 下限，不足部分按平台要求自动补齐（上限 1500s）",
+                     text="课时时长 = 下限，不足部分按平台要求自动补齐（上限 1800s ＝平台单页 30 分钟）",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")
                      ).pack(anchor="w", pady=(0, 6))
 
@@ -2322,13 +2326,13 @@ class WelearnApp:
         rand_time_row.pack(fill="x", pady=1)
         ctk.CTkRadioButton(rand_time_row, text="随机:", variable=self.time_var, value="random",
                            command=self._on_time_mode_change).pack(side="left")
-        self.time_min_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1080")
+        self.time_min_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1800")
         self.time_min_entry.pack(side="left", padx=5)
-        self.time_min_entry.insert(0, "1080")
+        self.time_min_entry.insert(0, "1800")
         ctk.CTkLabel(rand_time_row, text="~").pack(side="left")
-        self.time_max_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1260")
+        self.time_max_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1860")
         self.time_max_entry.pack(side="left", padx=5)
-        self.time_max_entry.insert(0, "1260")
+        self.time_max_entry.insert(0, "1860")
         ctk.CTkLabel(rand_time_row, text="秒/课").pack(side="left")
         self._on_time_mode_change()
 
@@ -2344,12 +2348,13 @@ class WelearnApp:
         cap_row = ctk.CTkFrame(shared_panel, fg_color="transparent")
         cap_row.pack(fill="x", pady=(8, 0))
         ctk.CTkLabel(cap_row, text="单节上限:", font=ctk.CTkFont(size=11)).pack(side="left")
-        self.cap_menu = ctk.CTkOptionMenu(cap_row, values=["10 分钟", "15 分钟", "20 分钟", "30 分钟", "不设上限"],
+        self.cap_menu = ctk.CTkOptionMenu(cap_row, values=["10 分钟", "15 分钟", "20 分钟", "30 分钟（平台要求）", "不设上限"],
                                           width=110, height=26, font=ctk.CTkFont(size=11),
                                           command=self._on_cap_change)
         self.cap_menu.pack(side="left", padx=6)
         _cap = int(getattr(self, "lesson_cap", 1200) or 0)
-        self.cap_menu.set(f"{_cap // 60} 分钟" if _cap else "不设上限")
+        self.cap_menu.set((f"{_cap // 60} 分钟（平台要求）" if _cap == 1800
+                           else (f"{_cap // 60} 分钟" if _cap else "不设上限")))
         ctk.CTkLabel(cap_row, text="（超限就停，下次接着补）",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")).pack(side="left")
 
@@ -2480,15 +2485,15 @@ class WelearnApp:
     # 不再用 600~900s 这种"比平台要求短"的下限——那会让日终批处理的学时审计必然对不上。
     # 真正的加速只来自「并行路数」，不来自「每节少学几分钟」。
     PRESETS = {
-        "安全（推荐）": dict(rate=(80, 92), dur=(1080, 1260), cooldown_every=4,
+        "安全（推荐）": dict(rate=(80, 92), dur=(1800, 1800), cooldown_every=4,
                          cooldown=(400, 900), cap=24, lanes=3,
                          big_break_every=12, big_break=(1800, 3600),
-                         note="3 路并行，每节按平台要求学满 18 分钟；每 4 节短休、每 12 节长休，单日最多 24 节。"),
-        "标准": dict(rate=(75, 90), dur=(1080, 1200), cooldown_every=6,
+                         note="3 路并行，每节按平台要求学满 30 分钟；每 4 节短休、每 12 节长休，单日最多 24 节。"),
+        "标准": dict(rate=(75, 90), dur=(1800, 1800), cooldown_every=6,
                    cooldown=(120, 300), cap=36, lanes=4,
                    big_break_every=18, big_break=(1200, 2400),
                    note="4 路并行，节奏略快；每节仍学满平台要求，单日最多 36 节。"),
-        "极速（不推荐）": dict(rate=(70, 85), dur=(540, 900), cooldown_every=8,
+        "极速（不推荐）": dict(rate=(70, 85), dur=(1800, 1800), cooldown_every=8,
                         cooldown=(60, 180), cap=999, lanes=6,
                         big_break_every=0, big_break=(0, 0),
                         note="⚠ 6 路 + 每节学时不足平台要求；隔天批处理大概率把完成状态打回。仅救急用。"),
@@ -2542,7 +2547,7 @@ class WelearnApp:
             lo = int(self.time_min_entry.get())
             hi = int(self.time_max_entry.get())
         except (ValueError, AttributeError):
-            lo, hi = 1080, 1260
+            lo, hi = 1800, 1860
         if lesson_only:
             lo, hi = 30, 45
         try:
@@ -3014,8 +3019,8 @@ class WelearnApp:
                 if v < 30:
                     self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
                     return
-                if v > 1500:
-                    self._log("[!] 单课时时长最多 1500 秒（平台单页上限 30 分钟）", "log_error")
+                if v > 1800:
+                    self._log("[!] 单课时时长最多 1800 秒（平台单页上限 30 分钟）", "log_error")
                     return
 
             # 并发路数（共用）
