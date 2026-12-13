@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.4.2"
+APP_VERSION = "4.4.3"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -622,7 +622,7 @@ HEARTBEAT_MIN = 48      # 常态心跳间隔下限（秒）
 HEARTBEAT_MAX = 58      # 常态心跳间隔上限（秒，不超过平台 60s 硬超时）
 HEARTBEAT_LONG = 70     # 长尾心跳间隔（秒），每 9~13 次出现一次
 HEARTBEAT_LONG_EVERY = (9, 13)
-DURATION_CAP = 2100     # 单课时最多等待（秒）：平台要求 1800，留 5 分钟波动余量
+DURATION_CAP = 600      # 单课时最多等待（秒）：真实做题 3~6 分钟，留余量到 10 分钟
 # 注：实际目标还会被 startsco 返回的 timelitsec 截断（达标即停表），所以这里只是保险上限，留余量
 
 
@@ -817,8 +817,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                            endcaltime="true" if final_reached else "false")
 
     # ── 3. 提交 SCORM 数据 ──
-    # 严格模式：时长没学满就不谎报 completed。
-    # 平台风控看的是「完成得比要求快多少」，秒完成的 completed 是典型脚本特征。
+    # 完成状态只看课件自报的 completion_status（studycourse.html:1823/1827），
+    # 学时是另一列，由服务端墙钟累计。这里的 reached 只用于日志与心跳判定。
     learned_total = base_total + int(elapsed)
     # 学时是否达到平台要求（仅用于日志/心跳判定，不再决定完成状态）
     if timer_target:
@@ -1297,7 +1297,7 @@ def _curriculum_worker(app):
     _cap = int(getattr(app, "lesson_cap", 0) or 0)
     cap_txt = (f"单节最多 {_cap // 60} 分钟" if _cap else "单节不设上限")
     app.message_queue.put({"type": "log",
-                           "text": f"ℹ️ 每节先查平台要求（多数 1800s＝30 分钟），按缺口补齐；{cap_txt}。"})
+                           "text": f"ℹ️ 每节按你设的时长跑，学够了平台就停止计时；{cap_txt}。"})
     app.message_queue.put({"type": "log",
                            "text": "ℹ️ 运行中每一路都会实时显示「已学/目标」，长时间没变化才说明卡住。"})
 
@@ -1398,7 +1398,7 @@ def _curriculum_worker(app):
 
             detail = f'目标{r["target"]}s'
             if r["timelitsec"]:
-                detail += f' / 平台要求{r["timelitsec"]}s'
+                detail += f' / 学时上限{r["timelitsec"]}s'
             if r["verified"] is not None:
                 detail += f' / 回读{r["verified"]}s'
             tag = "log_success" if (r["way1"] and r["way2"]) else "log_error"
@@ -1811,7 +1811,7 @@ class WelearnApp:
         self.cooldown_range = (400, 900)
         self.big_break_every = 12          # v4.4：每 N 节来一次长休息
         self.big_break_range = (1800, 3600)
-        self.lesson_cap = 2100           # 单节最多学多久（秒），0=不设上限；平台 timelitsec 实测 1800，
+        self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；实证真实做题 3~6 分钟，
                                          # 设小于 1800 会导致本节永远补不满，T+1 被回滚
 
         self._build_sidebar()
@@ -1844,8 +1844,8 @@ class WelearnApp:
 
     def _on_cap_change(self, choice):
         self.lesson_cap = 0 if choice.startswith("不设上限") else int(choice.split()[0]) * 60
-        if 0 < self.lesson_cap < 1620:
-            self._log(f"[!] 单节上限 {self.lesson_cap // 60} 分钟 < 安全档下界 27 分钟："
+        if 0 < self.lesson_cap < 180:
+            self._log(f"[!] 单节上限 {self.lesson_cap} 秒 < 安全档下界 3 分钟："
                       f"本节会补不满，剩下的留到下次接着补", "log_warning")
         self._save_prefs()
 
@@ -2125,7 +2125,7 @@ class WelearnApp:
         ctk.CTkLabel(hero, text="WE·LEARN 学习助手",
                      font=ctk.CTkFont(size=20, weight="bold"),
                      text_color=("#1b2a4a", "#e9f1ff")).pack(anchor="w")
-        ctk.CTkLabel(hero, text="按平台要求补齐学时 · 多路并行 · 提交后回读校验",
+        ctk.CTkLabel(hero, text="完成看题目 · 学时自己定 · 多路并行 · 提交后回读校验",
                      font=ctk.CTkFont(size=11),
                      text_color=("#5b7099", "#8aa4c8")).pack(anchor="w", pady=(3, 2))
 
@@ -2314,7 +2314,7 @@ class WelearnApp:
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 8))
 
         ctk.CTkLabel(shared_panel,
-                     text="课时时长 = 下限，不足部分按平台要求自动补齐（上限 1800s ＝平台单页 30 分钟）",
+                     text="课时时长 = 每节大概学多久（随机取区间）；学够了平台自动停止计时",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")
                      ).pack(anchor="w", pady=(0, 6))
 
@@ -2356,16 +2356,14 @@ class WelearnApp:
         ctk.CTkLabel(cap_row, text="单节上限:", font=ctk.CTkFont(size=11)).pack(side="left")
         self.cap_menu = ctk.CTkOptionMenu(
             cap_row,
-            values=["10 分钟", "15 分钟", "20 分钟", "25 分钟",
-                    "30 分钟（平台要求）", "35 分钟（留波动）", "不设上限"],
+            values=["3 分钟", "5 分钟", "7 分钟", "10 分钟",
+                    "15 分钟", "20 分钟", "不设上限"],
             width=132, height=26, font=ctk.CTkFont(size=11),
             command=self._on_cap_change)
         self.cap_menu.pack(side="left", padx=6)
-        _cap = int(getattr(self, "lesson_cap", 2100) or 0)
-        if _cap == 2100:
-            _cap_label = "35 分钟（留波动）"
-        elif _cap == 1800:
-            _cap_label = "30 分钟（平台要求）"
+        _cap = int(getattr(self, "lesson_cap", 420) or 0)
+        if _cap == 420:
+            _cap_label = "7 分钟"
         elif _cap:
             _cap_label = f"{_cap // 60} 分钟"
         else:
@@ -2497,28 +2495,29 @@ class WelearnApp:
 
         # ── 日志已移至侧边栏 ──
 
-    # v4.7：三档一律给「基准 ± 波动」的真区间，不再给单值。
-    # 依据（2026-12-13 查社区同类实现）：
-    #   · Welearn 时长精灵（scriptcat #5491）内置「随机波动时间」，建议波动 1~5 分钟，
-    #     原文理由：「每次挂机时长均有微小差异，规避平台死板的数据检测」
-    #   · WElearn 随行课堂：学习时长在所选值上下浮动 2~3 小时
-    #   · Auto_WeLearn / WelearnBrainBurst 都支持 "1800-2000" 区间写法
-    # 固定值（lo == hi）本身就是最硬的机器特征——每节一秒不差，比时长长短更可疑。
+    # v4.4.3：三档改成「真随机区间」，并且把量级拉回真实做题耗时。
+    # 依据：
+    #   · 本账号实证（cid=2416 共 144 节全完成）：学时 3~6 分钟，中位 4 分 01 秒，
+    #     平台全认——timelitsec=1800 是「最多记 30 分钟」的上限，不是「必须学 30 分钟」。
+    #   · studycourse.html:1737 `useSeconds >= timelitsec → endcaltime=true` 是封顶判断；
+    #     :1823 完成只看 `cmi.completion_status`（课件里题目做完就报 completed）。
+    #   · 社区同类：Auto_WeLearn 提示「建议 10~60 秒」；Welearn 时长精灵内置
+    #     1~5 分钟随机波动，理由是「规避平台死板的数据检测」。
+    # 固定值（lo == hi）才是最硬的机器特征——每节一秒不差，比时长长短更可疑。
     PRESETS = {
-        "安全（推荐）": dict(rate=(80, 92), dur=(1620, 1980), cooldown_every=4,
-                         cooldown=(400, 900), cap=24, lanes=3,
-                         big_break_every=12, big_break=(1800, 3600),
-                         note="每节 27~33 分钟，围着平台要求的 30 分钟上下浮动。"
-                              "学时账目对得上，最不容易被清。代价是慢：139 节要跑 3 天。"),
-        "标准": dict(rate=(75, 90), dur=(960, 1440), cooldown_every=6,
-                   cooldown=(120, 300), cap=36, lanes=4,
-                   big_break_every=18, big_break=(1200, 2400),
-                   note="每节 16~24 分钟，平均 20 分钟。「完成」的勾照样拿到，学时短一截。"
-                        "快 1.5 倍，风险中等。"),
-        "极速（不推荐）": dict(rate=(70, 85), dur=(420, 780), cooldown_every=8,
-                        cooldown=(60, 180), cap=999, lanes=6,
+        "安全（推荐）": dict(rate=(80, 92), dur=(180, 420), cooldown_every=4,
+                         cooldown=(120, 300), cap=24, lanes=3,
+                         big_break_every=12, big_break=(1200, 2400),
+                         note="每节 3~7 分钟，跟你平时做完一节练习差不多。"
+                              "「完成」照样拿到。139 节约 3 小时。"),
+        "标准": dict(rate=(75, 90), dur=(120, 300), cooldown_every=6,
+                   cooldown=(60, 180), cap=36, lanes=4,
+                   big_break_every=18, big_break=(900, 1800),
+                   note="每节 2~5 分钟，比真做练习短一点。勾照样拿到，快一些。"),
+        "极速（不推荐）": dict(rate=(70, 85), dur=(60, 180), cooldown_every=8,
+                        cooldown=(60, 120), cap=999, lanes=6,
                         big_break_every=0, big_break=(0, 0),
-                        note="每节 7~13 分钟，只求勾上「已完成」。学时明显不够，"
+                        note="每节 1~3 分钟，只求勾上「已完成」。学时明显偏离正常做题耗时，"
                              "被老师抽查或批处理清掉的风险最高。赶截止日期才用。"),
     }
 
@@ -2574,7 +2573,7 @@ class WelearnApp:
             lo = int(self.time_min_entry.get())
             hi = int(self.time_max_entry.get())
         except (ValueError, AttributeError):
-            lo, hi = 1800, 1860
+            lo, hi = 180, 420
         if lesson_only:
             lo, hi = 30, 45
         try:
@@ -2603,10 +2602,10 @@ class WelearnApp:
     def _update_mode_hint(self):
         mode = self.task_mode_var.get()
         tips = {
-            "curriculum": "每节按平台要求学满，完成度和学时一起拿，账目对得平——推荐用这个。",
+            "curriculum": "做题 + 补学时。完成度由题目决定，学时按你设的时长累计，两笔账都有——推荐用这个。",
             "lessononly": "30~45 秒一节，只把「未完成」变「已完成」。"
-                          "⚠ 学时不会补，平台隔天按学时复核可能打回；赶时间才用，事后要用「刷课并计时」补一趟。",
-            "timeonly": "已经做完题、只差时长时用。不发答题记录，只按平台要求累计学习时间。",
+                          "⚠ 学时几乎不涨，账面上看就是「秒完」，最容易被看出来；赶时间才用。",
+            "timeonly": "已经做完题、只差学时的时候用。不碰题目，只累计学习时间。",
         }
         try:
             self.mode_hint.configure(text=tips.get(mode, ""))
@@ -3050,7 +3049,7 @@ class WelearnApp:
                 if v < 30:
                     self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
                     return
-                if v > 2100:
+                if v > 600:
                     self._log("[!] 单课时时长最多 2100 秒（给 30 分钟留 5 分钟波动余量）", "log_error")
                     return
 
