@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.6"
+APP_VERSION = "4.4.2"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -622,7 +622,7 @@ HEARTBEAT_MIN = 48      # 常态心跳间隔下限（秒）
 HEARTBEAT_MAX = 58      # 常态心跳间隔上限（秒，不超过平台 60s 硬超时）
 HEARTBEAT_LONG = 70     # 长尾心跳间隔（秒），每 9~13 次出现一次
 HEARTBEAT_LONG_EVERY = (9, 13)
-DURATION_CAP = 1800     # 单课时最多等待（秒），平台单页上限 30min
+DURATION_CAP = 2100     # 单课时最多等待（秒）：平台要求 1800，留 5 分钟波动余量
 # 注：实际目标还会被 startsco 返回的 timelitsec 截断（达标即停表），所以这里只是保险上限，留余量
 
 
@@ -1811,7 +1811,7 @@ class WelearnApp:
         self.cooldown_range = (400, 900)
         self.big_break_every = 12          # v4.4：每 N 节来一次长休息
         self.big_break_range = (1800, 3600)
-        self.lesson_cap = 1800           # 单节最多学多久（秒），0=不设上限；平台 timelitsec 实测 1800，
+        self.lesson_cap = 2100           # 单节最多学多久（秒），0=不设上限；平台 timelitsec 实测 1800，
                                          # 设小于 1800 会导致本节永远补不满，T+1 被回滚
 
         self._build_sidebar()
@@ -1843,9 +1843,9 @@ class WelearnApp:
         _save_config(self._config)
 
     def _on_cap_change(self, choice):
-        self.lesson_cap = 0 if choice == "不设上限" else int(choice.split()[0]) * 60
-        if 0 < self.lesson_cap < 1800:
-            self._log(f"[!] 单节上限 {self.lesson_cap // 60} 分钟 < 平台要求的 30 分钟："
+        self.lesson_cap = 0 if choice.startswith("不设上限") else int(choice.split()[0]) * 60
+        if 0 < self.lesson_cap < 1620:
+            self._log(f"[!] 单节上限 {self.lesson_cap // 60} 分钟 < 安全档下界 27 分钟："
                       f"本节会补不满，剩下的留到下次接着补", "log_warning")
         self._save_prefs()
 
@@ -2354,13 +2354,23 @@ class WelearnApp:
         cap_row = ctk.CTkFrame(shared_panel, fg_color="transparent")
         cap_row.pack(fill="x", pady=(8, 0))
         ctk.CTkLabel(cap_row, text="单节上限:", font=ctk.CTkFont(size=11)).pack(side="left")
-        self.cap_menu = ctk.CTkOptionMenu(cap_row, values=["10 分钟", "15 分钟", "20 分钟", "30 分钟（平台要求）", "不设上限"],
-                                          width=110, height=26, font=ctk.CTkFont(size=11),
-                                          command=self._on_cap_change)
+        self.cap_menu = ctk.CTkOptionMenu(
+            cap_row,
+            values=["10 分钟", "15 分钟", "20 分钟", "25 分钟",
+                    "30 分钟（平台要求）", "35 分钟（留波动）", "不设上限"],
+            width=132, height=26, font=ctk.CTkFont(size=11),
+            command=self._on_cap_change)
         self.cap_menu.pack(side="left", padx=6)
-        _cap = int(getattr(self, "lesson_cap", 1200) or 0)
-        self.cap_menu.set((f"{_cap // 60} 分钟（平台要求）" if _cap == 1800
-                           else (f"{_cap // 60} 分钟" if _cap else "不设上限")))
+        _cap = int(getattr(self, "lesson_cap", 2100) or 0)
+        if _cap == 2100:
+            _cap_label = "35 分钟（留波动）"
+        elif _cap == 1800:
+            _cap_label = "30 分钟（平台要求）"
+        elif _cap:
+            _cap_label = f"{_cap // 60} 分钟"
+        else:
+            _cap_label = "不设上限"
+        self.cap_menu.set(_cap_label)
         ctk.CTkLabel(cap_row, text="（超限就停，下次接着补）",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")).pack(side="left")
 
@@ -2487,25 +2497,28 @@ class WelearnApp:
 
         # ── 日志已移至侧边栏 ──
 
-    # v4.5：平台对每节的要求是 timelitsec=1800 秒（30 分钟，三课 16 节样本实测一致）。
-    # 但「完成」这个勾由 setscoinfo 的 completion_status 决定，与学时是两笔独立的账：
-    #   勾 = 交了就有；学时 = 服务端自己数秒数，客户端报多少都不认。
-    # 所以三档的差别就是「学时补多少」——补满最稳但最慢，这就是让用户自己权衡的那根杠杆。
+    # v4.7：三档一律给「基准 ± 波动」的真区间，不再给单值。
+    # 依据（2026-12-13 查社区同类实现）：
+    #   · Welearn 时长精灵（scriptcat #5491）内置「随机波动时间」，建议波动 1~5 分钟，
+    #     原文理由：「每次挂机时长均有微小差异，规避平台死板的数据检测」
+    #   · WElearn 随行课堂：学习时长在所选值上下浮动 2~3 小时
+    #   · Auto_WeLearn / WelearnBrainBurst 都支持 "1800-2000" 区间写法
+    # 固定值（lo == hi）本身就是最硬的机器特征——每节一秒不差，比时长长短更可疑。
     PRESETS = {
-        "安全（推荐）": dict(rate=(80, 92), dur=(1800, 1800), cooldown_every=4,
+        "安全（推荐）": dict(rate=(80, 92), dur=(1620, 1980), cooldown_every=4,
                          cooldown=(400, 900), cap=24, lanes=3,
                          big_break_every=12, big_break=(1800, 3600),
-                         note="每节真学 30 分钟，跟上课一样。学时账目对得上，最不容易被清。"
-                              "代价是慢：139 节的课要跑 3 天。"),
-        "标准": dict(rate=(75, 90), dur=(1200, 1200), cooldown_every=6,
+                         note="每节 27~33 分钟，围着平台要求的 30 分钟上下浮动。"
+                              "学时账目对得上，最不容易被清。代价是慢：139 节要跑 3 天。"),
+        "标准": dict(rate=(75, 90), dur=(960, 1440), cooldown_every=6,
                    cooldown=(120, 300), cap=36, lanes=4,
                    big_break_every=18, big_break=(1200, 2400),
-                   note="每节 20 分钟，后 10 分钟不补。「完成」的勾照样拿到，但学时短一截。"
+                   note="每节 16~24 分钟，平均 20 分钟。「完成」的勾照样拿到，学时短一截。"
                         "快 1.5 倍，风险中等。"),
-        "极速（不推荐）": dict(rate=(70, 85), dur=(600, 600), cooldown_every=8,
+        "极速（不推荐）": dict(rate=(70, 85), dur=(420, 780), cooldown_every=8,
                         cooldown=(60, 180), cap=999, lanes=6,
                         big_break_every=0, big_break=(0, 0),
-                        note="每节 10 分钟，只求勾上「已完成」。学时明显不够，"
+                        note="每节 7~13 分钟，只求勾上「已完成」。学时明显不够，"
                              "被老师抽查或批处理清掉的风险最高。赶截止日期才用。"),
     }
 
@@ -3022,6 +3035,10 @@ class WelearnApp:
                 if lo > hi:
                     self._log("[!] 随机时长范围错误", "log_error")
                     return
+                if lo == hi:
+                    # 选了「随机」却给同样的上下限，等于固定值——每节一秒不差才是最容易露的特征
+                    self._log(f"[!] 随机模式但上下限都是 {lo} 秒 = 固定值；"
+                              f"建议留 60~300 秒波动（社区同类工具建议 1~5 分钟）", "log_warning")
                 if mode == "curriculum":
                     self.curriculum_duration = [lo, hi]
                 else:
@@ -3033,8 +3050,8 @@ class WelearnApp:
                 if v < 30:
                     self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
                     return
-                if v > 1800:
-                    self._log("[!] 单课时时长最多 1800 秒（平台单页上限 30 分钟）", "log_error")
+                if v > 2100:
+                    self._log("[!] 单课时时长最多 2100 秒（给 30 分钟留 5 分钟波动余量）", "log_error")
                     return
 
             # 并发路数（共用）
