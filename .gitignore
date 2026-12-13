@@ -49,3 +49,7 @@ tools/*.txt
 tools/_run.*
 tools/_scroll.log
 tools/_build.log
+
+docs/recon/*.json
+docs/recon/summary_*.md
+tools/cookie.txt
