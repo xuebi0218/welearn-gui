@@ -26,7 +26,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='WelearnGUI-v4.4.2',
+    name='WelearnGUI-v4.4.3',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
