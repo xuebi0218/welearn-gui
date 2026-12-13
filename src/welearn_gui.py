@@ -2,6 +2,9 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.4: 防打回加固——预设时长对齐平台 timelitsec（不再比平台要求短）、心跳从 20~32s
+      改为贴着 60s 上限的 48~58s 带稀疏长尾（消除"精准 N 秒"机器特征）、错峰启动放宽到
+      45s、新增每 N 节长休息、新增「学时账目」小结（平台要求/实际入账/缺口一目了然）。
 v3.2: 新增题目解析和答题记录提交功能。
 v3.3: 修复章节学习时长为0的bug，刷课模式支持多线程并发+真实学习时长。
 v3.4: 修复刷时长模式心跳未触发导致时长不增长的bug。
@@ -51,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.3"
+APP_VERSION = "4.4"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -610,10 +613,26 @@ def welearn_get_lessons(session, cid, uid, unitidx, classid):
 # 平台每个课时都带 timelitsec（要求学习的秒数，实测常见 1080s = 18min），
 # 并回传 useSeconds（该课时已累计的有效时长）。脚本按"缺口"补齐，而不是固定 60~120s，
 # 这样既不会因为"90 秒干完 18 分钟的活"被时钟流速校验命中，也不浪费多余时间。
-HEARTBEAT_MIN = 20      # 心跳间隔下限（秒），平台硬上限 60s
-HEARTBEAT_MAX = 32      # 心跳间隔上限（秒）
+# v4.4：心跳节奏重做。
+# 平台要求「至少每 60 秒一次心跳」，v4.3 及以前用 20~32s——比平台更勤，
+# 但连续几百次精准 25 秒恰恰是最明显的人工指纹（真人不会这么规整）。
+# 现在贴着 60s 上限走：常态 48~58s，每 9~13 次来一次 ~70s 的长尾（模拟切走又切回）。
+# 长尾偶尔超一次不会丢时长，因为每节结束时补的那次心跳会把墙钟累计上去。
+HEARTBEAT_MIN = 48      # 常态心跳间隔下限（秒）
+HEARTBEAT_MAX = 58      # 常态心跳间隔上限（秒，不超过平台 60s 硬超时）
+HEARTBEAT_LONG = 70     # 长尾心跳间隔（秒），每 9~13 次出现一次
+HEARTBEAT_LONG_EVERY = (9, 13)
 DURATION_CAP = 1800     # 单课时最多等待（秒），平台单页上限 30min
 # 注：实际目标还会被 startsco 返回的 timelitsec 截断（达标即停表），所以这里只是保险上限，留余量
+
+
+def _next_hb_gap(hb_count=0):
+    """下一次心跳间隔（秒）。常态抖动 + 稀疏长尾，避免「精准 N 秒一次」的机器特征。"""
+    if hb_count > 0:
+        lo, hi = HEARTBEAT_LONG_EVERY
+        if hb_count % random.randint(lo, hi) == 0:
+            return HEARTBEAT_LONG + random.uniform(-3.0, 3.0)
+    return random.uniform(HEARTBEAT_MIN, HEARTBEAT_MAX)
 
 
 def _last_json(body):
@@ -754,11 +773,12 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     target = _clamp(target, 0, duration_cap if duration_cap else DURATION_CAP)
     result["target"] = target
 
-    # ── 2. 等时长 + 心跳（官方 60s 一次，这里 20~32s 更稳；达标即停表）──
+    # ── 2. 等时长 + 心跳（贴着平台 60s 上限走，带长尾抖动；达标即停表）──
     base_total = req["use_seconds"]
     timer_target = req["timelitsec"] or 0
     elapsed = 0.0
-    next_hb = random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
+    hb_count = 0
+    next_hb = _next_hb_gap(0)
     reached = timer_target > 0 and base_total >= timer_target
     while elapsed < target and not reached:
         if stop_check and stop_check():
@@ -775,7 +795,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                                    str(int(elapsed)), str(base_total + int(elapsed)),
                                    timelitsec=timer_target,
                                    endcaltime="true" if reached else "false")
-            next_hb = elapsed + random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
+            hb_count += 1
+            next_hb = elapsed + _next_hb_gap(hb_count)
             if progress_cb:
                 try:
                     progress_cb({"elapsed": int(elapsed), "target": int(target),
@@ -1305,6 +1326,10 @@ def _curriculum_worker(app):
     processed = [0]
     cooldown_every = int(getattr(app, 'cooldown_every', 4) or 0)
     cooldown_range = getattr(app, 'cooldown_range', (400, 900))
+    big_every = int(getattr(app, 'big_break_every', 0) or 0)
+    big_range = getattr(app, 'big_break_range', (1800, 3600))
+    # v4.4：学时账目——跑完能直接说清「平台要求多少、实际入账多少、差在哪」
+    gap_stat = {"lessons": 0, "need": 0, "got": 0}
 
     def process_one(unit_i, course, lane_id=0, session=None):
         if app.stop_requested:
@@ -1380,14 +1405,28 @@ def _curriculum_worker(app):
             ok_txt = "答题记录✓" if r["way1"] else "答题记录✗"
             sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
             app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
+            # v4.4：学时账目累计（平台要求 vs 实际回读入账）
+            if r["timelitsec"]:
+                with stats_lock:
+                    gap_stat["lessons"] += 1
+                    gap_stat["need"] += int(r["timelitsec"])
+                    gap_stat["got"] += int(r["verified"] or 0)
+
             if r["timelitsec"] and (r["verified"] or 0) < r["timelitsec"]:
-                # 完成状态已经写进去了（平台按 completion_status 判定，不看学时），
-                # 这里只提示“学时还差多少”，别让人以为没成功。
                 need = int(r["timelitsec"]) - int(r["verified"] or 0)
-                app.message_queue.put({
-                    "type": "log_warning",
-                    "text": f'  · 已完成状态已记录；学时 {r["verified"] or 0}/{r["timelitsec"]}s，'
-                            f'还差约 {max(1, need // 60)} 分钟，需要学时再用「刷课并计时」补'})
+                if lesson_only:
+                    # 只刷课模式故意只给 30~45s，学时必然有缺口——必须说清后果，
+                    # 否则用户第二天看到「打回未完成」会以为工具坏了。
+                    app.message_queue.put({
+                        "type": "log_warning",
+                        "text": f'  · 完成度已标记；但学时只有 {r["verified"] or 0}/{r["timelitsec"]}s，'
+                                f'缺 {max(1, need // 60)} 分钟。平台隔天按学时复核会打回，'
+                                f'跑完请用「刷课并计时」补一趟'})
+                else:
+                    app.message_queue.put({
+                        "type": "log_warning",
+                        "text": f'  · 已完成状态已记录；学时 {r["verified"] or 0}/{r["timelitsec"]}s，'
+                                f'还差约 {max(1, need // 60)} 分钟，下一轮会接着补'})
         except Exception as e:
             app.message_queue.put({"type": "log_error", "text": f'  {tag_pre}✗ [异常] {loc} - {e}'})
             with stats_lock:
@@ -1413,7 +1452,8 @@ def _curriculum_worker(app):
     def lane(lane_id):
         """一路独立浏览器：自己的 Session、自己的心跳节奏，抢剩余课时。"""
         session = _clone_session(app.session)
-        time.sleep(random.uniform(0, 12))          # 错峰启动，别让几路同时开始
+        # 错峰启动：v4.4 从 0~12s 放宽到 0~45s，别让几路在同一秒起身（同秒并发是明显特征）
+        time.sleep(random.uniform(0, 45))
         done_here = 0
         while not app.stop_requested:
             item = next_item()
@@ -1426,6 +1466,13 @@ def _curriculum_worker(app):
                 rest = random.randint(cooldown_range[0], cooldown_range[1])
                 app.message_queue.put({"type": "log",
                                        "text": f'☕ L{lane_id + 1} 休息 {rest}s（降低集中完成特征）'})
+                _sleep_interruptible(rest, lambda: app.stop_requested)
+            # v4.4：长休息——每 N 节离场 20~60 分钟，把「一口气刷完」的形态打散
+            if big_every and done_here % big_every == 0:
+                rest = random.randint(big_range[0], big_range[1])
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'🛋 L{lane_id + 1} 长休息 {rest // 60} 分钟（模拟离开，压低连续完成特征）'})
                 _sleep_interruptible(rest, lambda: app.stop_requested)
 
     threads = [threading.Thread(target=lane, args=(i,), daemon=True)
@@ -1441,6 +1488,28 @@ def _curriculum_worker(app):
                                "text": f'⚠️ 已停止 | 完成 {processed[0]}/{total}'})
     app.message_queue.put({"type": "log",
                            "text": f'✅ 进度 {processed[0]}/{total}｜剩余 {total - processed[0]} 个'})
+
+    # v4.4：学时账目小结——被打回绝大多数是「学时对不上」，这里直接把账摊开
+    if gap_stat["lessons"]:
+        need_min = gap_stat["need"] // 60
+        got_min = gap_stat["got"] // 60
+        miss = max(0, gap_stat["need"] - gap_stat["got"])
+        ratio = gap_stat["got"] / gap_stat["need"] if gap_stat["need"] else 1.0
+        if ratio >= 0.95:
+            app.message_queue.put({
+                "type": "log_success",
+                "text": f'📊 学时账目：{gap_stat["lessons"]} 节，平台要求 {need_min} 分钟，'
+                        f'入账 {got_min} 分钟 —— 账是平的，隔天复核不会被挑'})
+        else:
+            app.message_queue.put({
+                "type": "log_warning",
+                "text": f'📊 学时账目：{gap_stat["lessons"]} 节，平台要求 {need_min} 分钟，'
+                        f'入账 {got_min} 分钟，缺 {miss // 60} 分钟（{ratio:.0%}）'
+                        f' —— 这个缺口正是"打回未完成"的来源'})
+            app.message_queue.put({
+                "type": "log",
+                "text": f'   补法：用「刷课并计时」再跑一趟，按每节 {max(1, miss // max(1, gap_stat["lessons"]) // 60)} '
+                        f'分钟补；或明天跑 {max(1, miss // 1080)} 节即可补齐'})
 
     app.message_queue.put({"type": "curriculum_complete",
                            "way1_ok": counters["way1_ok"], "way1_fail": counters["way1_fail"],
@@ -1740,6 +1809,8 @@ class WelearnApp:
         self.daily_lesson_cap = 24
         self.cooldown_every = 4
         self.cooldown_range = (400, 900)
+        self.big_break_every = 12          # v4.4：每 N 节来一次长休息
+        self.big_break_range = (1800, 3600)
         self.lesson_cap = 1200           # 单节最多学多久（秒），0=不设上限
 
         self._build_sidebar()
@@ -2070,9 +2141,9 @@ class WelearnApp:
         self.preset_label.pack(side="right")
 
         for line in (
-            "· 平台按真实在线时长计学时，单课时通常 18 分钟，脚本自动补齐并回读校验",
-            "· 并行 = 同时上多节课，每节仍按真实时间算，只是总墙钟被摊薄",
-            "· 集中完成最容易被复核，默认 3~4 路 + 单日上限 + 每几节休息",
+            "· 平台按真实在线时长计学时（单节通常 18 分钟）：学时压不了，只能靠并行摊薄墙钟",
+            "· 并行 = 几节课同时进行，每节仍学满平台要求；总时长 ÷ 路数 = 你实际要等的时间",
+            "· 集中完成最容易被复核：默认 3 路 + 单日上限 + 每 4 节短休 + 每 12 节长休",
         ):
             ctk.CTkLabel(self.risk_frame, text=line, font=ctk.CTkFont(size=11),
                          justify="left", wraplength=380,
@@ -2082,7 +2153,7 @@ class WelearnApp:
         preset_row = ctk.CTkFrame(self.risk_frame, fg_color="transparent")
         preset_row.pack(fill="x", padx=15, pady=(0, 6))
         self.preset_seg = ctk.CTkSegmentedButton(
-            preset_row, values=["安全（推荐）", "标准", "极速"],
+            preset_row, values=["安全（推荐）", "标准", "极速（不推荐）"],
             command=self._on_preset_change, height=30)
         self.preset_seg.pack(side="left")
         self.preset_seg.set("安全（推荐）")
@@ -2251,13 +2322,13 @@ class WelearnApp:
         rand_time_row.pack(fill="x", pady=1)
         ctk.CTkRadioButton(rand_time_row, text="随机:", variable=self.time_var, value="random",
                            command=self._on_time_mode_change).pack(side="left")
-        self.time_min_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="600")
+        self.time_min_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1080")
         self.time_min_entry.pack(side="left", padx=5)
-        self.time_min_entry.insert(0, "600")
+        self.time_min_entry.insert(0, "1080")
         ctk.CTkLabel(rand_time_row, text="~").pack(side="left")
-        self.time_max_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="900")
+        self.time_max_entry = ctk.CTkEntry(rand_time_row, width=55, placeholder_text="1260")
         self.time_max_entry.pack(side="left", padx=5)
-        self.time_max_entry.insert(0, "900")
+        self.time_max_entry.insert(0, "1260")
         ctk.CTkLabel(rand_time_row, text="秒/课").pack(side="left")
         self._on_time_mode_change()
 
@@ -2386,44 +2457,54 @@ class WelearnApp:
         self.root.after(200, self._refresh_scrollregion)
 
         # 恢复上次使用的节奏预设
+        # v4.4 修：以前只有配置里存过 preset 才应用，首次启动会「标签写安全、参数却是默认值」。
+        # 现在无论有没有历史都显式应用一次，保证界面说的就是实际在跑的。
         saved_preset = (self._config or {}).get("preset")
-        preset_name = {"safe": "安全（推荐）", "standard": "标准", "fast": "极速"}.get(saved_preset)
-        if preset_name:
-            try:
-                self.preset_seg.set(preset_name)
-                self._on_preset_change(preset_name)
-            except Exception:
-                pass
+        preset_name = {"safe": "安全（推荐）", "standard": "标准",
+                       "fast": "极速（不推荐）"}.get(saved_preset) or "安全（推荐）"
+        try:
+            self.preset_seg.set(preset_name)
+            self._on_preset_change(preset_name)
+        except Exception:
+            pass
 
         # 初始化节奏预估文案
         try:
             self._update_estimate()
-            self.preset_label.configure(text="当前：安全（推荐）")
         except Exception:
             pass
 
         # ── 日志已移至侧边栏 ──
 
+    # v4.4：预设的时长全部对齐平台 timelitsec（实测 1080s），
+    # 不再用 600~900s 这种"比平台要求短"的下限——那会让日终批处理的学时审计必然对不上。
+    # 真正的加速只来自「并行路数」，不来自「每节少学几分钟」。
     PRESETS = {
-        "安全（推荐）": dict(rate=(80, 92), dur=(600, 900), cooldown_every=4,
+        "安全（推荐）": dict(rate=(80, 92), dur=(1080, 1260), cooldown_every=4,
                          cooldown=(400, 900), cap=24, lanes=3,
-                         note="3 路并行，每路真实学满；每 4 节休息，单日最多 24 节。"),
-        "标准": dict(rate=(75, 90), dur=(480, 720), cooldown_every=6,
+                         big_break_every=12, big_break=(1800, 3600),
+                         note="3 路并行，每节按平台要求学满 18 分钟；每 4 节短休、每 12 节长休，单日最多 24 节。"),
+        "标准": dict(rate=(75, 90), dur=(1080, 1200), cooldown_every=6,
                    cooldown=(120, 300), cap=36, lanes=4,
-                   note="4 路并行，节奏略快；适合课时多、时间紧。"),
-        "极速": dict(rate=(70, 85), dur=(120, 300), cooldown_every=0,
-                   cooldown=(0, 0), cap=999, lanes=6,
-                   note="⚠ 6 路 + 短时长；每节没学够平台要求，被复核打回概率很高，仅救急。"),
+                   big_break_every=18, big_break=(1200, 2400),
+                   note="4 路并行，节奏略快；每节仍学满平台要求，单日最多 36 节。"),
+        "极速（不推荐）": dict(rate=(70, 85), dur=(540, 900), cooldown_every=8,
+                        cooldown=(60, 180), cap=999, lanes=6,
+                        big_break_every=0, big_break=(0, 0),
+                        note="⚠ 6 路 + 每节学时不足平台要求；隔天批处理大概率把完成状态打回。仅救急用。"),
     }
 
     def _on_preset_change(self, choice):
         p = self.PRESETS.get(choice)
         if not p:
             return
-        self.risk_preset = {"安全（推荐）": "safe", "标准": "standard", "极速": "fast"}[choice]
+        self.risk_preset = {"安全（推荐）": "safe", "标准": "standard",
+                            "极速（不推荐）": "fast"}.get(choice, "safe")
         self.daily_lesson_cap = p["cap"]
         self.cooldown_every = p["cooldown_every"]
         self.cooldown_range = p["cooldown"]
+        self.big_break_every = p.get("big_break_every", 0)
+        self.big_break_range = p.get("big_break", (0, 0))
 
         # 同步控件
         lo, hi = p["rate"]
@@ -2447,33 +2528,52 @@ class WelearnApp:
 
         self.preset_label.configure(text=f"当前：{choice}")
         self._update_estimate()
+        # 记住这次选的档，下次开窗直接用它（否则每次回落到默认，参数和标签会对不上）
+        try:
+            if isinstance(self._config, dict):
+                self._config["preset"] = self.risk_preset
+                _save_config(self._config)
+        except Exception:
+            pass
 
     def _update_estimate(self):
+        lesson_only = self.task_mode_var.get() == "lessononly"
         try:
             lo = int(self.time_min_entry.get())
             hi = int(self.time_max_entry.get())
         except (ValueError, AttributeError):
-            lo, hi = 600, 900
-        avg = max(1, (lo + hi) // 2)
-        cap = min(self.daily_lesson_cap, 999)
+            lo, hi = 1080, 1260
+        if lesson_only:
+            lo, hi = 30, 45
+        try:
+            cap = min(self.daily_lesson_cap, 999)
+        except (TypeError, AttributeError):
+            cap = 24
         try:
             lanes = max(1, int(self.threads_entry.get()))
         except (ValueError, AttributeError):
             lanes = 4
-        per_day_min = avg * cap / 60.0 / lanes
-        extra = ""
-        if self.cooldown_every:
-            extra = f"，另加每 {self.cooldown_every} 节约 {self.cooldown_range[0]//60}~" \
-                    f"{self.cooldown_range[1]//60} 分钟休息"
+        # 墙钟 = 学习时间 ÷ 路数 + 休息时间 ÷ 路数（休息是每路各休各的）
+        work_min = (lo + hi) / 2.0 * cap / 60.0 / lanes
+        rest_min = 0.0
+        if self.cooldown_every and not lesson_only:
+            n = cap // max(1, self.cooldown_every)
+            rest_min += n * (sum(self.cooldown_range) / 2.0) / 60.0 / lanes
+        if getattr(self, "big_break_every", 0) and not lesson_only:
+            n = cap // self.big_break_every
+            rest_min += n * (sum(self.big_break_range) / 2.0) / 60.0 / lanes
+        total_min = work_min + rest_min
+        head = (f"⏱ 单节 {lo}~{hi} 秒" if lesson_only else f"⏱ 单节 {lo//60}~{hi//60} 分")
         self.estimate_label.configure(
-            text=f"⏱ 单节 {lo//60}~{hi//60} 分 × {lanes} 路 ⇒ 单日 {cap} 节约 "
-                 f"{per_day_min/60:.1f} 小时 · 今日已跑 {_quota_today(self._config)['lessons']} 节")
+            text=f"{head} × {lanes} 路 ⇒ 单日 {cap} 节约 {total_min/60:.1f} 小时"
+                 f"（含休息）· 今日已跑 {_quota_today(self._config)['lessons']} 节")
 
     def _update_mode_hint(self):
         mode = self.task_mode_var.get()
         tips = {
-            "curriculum": "先做题留答题记录，再按平台要求把学习时长补齐——完成度和学时一起拿。",
-            "lessononly": "30~45 秒一节，把「未完成」变「已完成」；学时不够不影响完成状态。",
+            "curriculum": "每节按平台要求学满，完成度和学时一起拿，账目对得平——推荐用这个。",
+            "lessononly": "30~45 秒一节，只把「未完成」变「已完成」。"
+                          "⚠ 学时不会补，平台隔天按学时复核可能打回；赶时间才用，事后要用「刷课并计时」补一趟。",
             "timeonly": "已经做完题、只差时长时用。不发答题记录，只按平台要求累计学习时间。",
         }
         try:
