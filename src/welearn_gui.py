@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.4.4"
+APP_VERSION = "4.5.0"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -72,6 +72,7 @@ from urllib.parse import urlparse, parse_qs
 import requests
 import customtkinter as ctk
 import tkinter as tk
+import tkinter.ttk as ttk
 from PIL import Image, ImageDraw, ImageTk
 from tkinter import messagebox
 
@@ -687,6 +688,56 @@ def _parse_hms(txt):
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
 
 
+def _lesson_done(c):
+    """平台 iscomplete 是中文：'已完成' 才算完成，'未完成' 不算。"""
+    txt = str((c or {}).get("iscomplete", "") or "")
+    return ("已" in txt) and ("未" not in txt)
+
+
+def _lesson_visible(c):
+    return str((c or {}).get("isvisible", "true")).lower() != "false"
+
+
+def _fmt_sec_short(sec):
+    """秒 -> 'mm:ss' 或 'h:mm:ss'，给表格里的已学时长用。"""
+    sec = max(0, int(sec or 0))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def fetch_course_lessons(session, cid, uid, classid, units):
+    """拉取整门课所有单元的小节（平台 scoLeaves 本来就是小节粒度）。
+
+    返回 (lessons, failed_units)。每个 lesson 是扁平 dict，带原始响应 raw，
+    下游刷课逻辑直接复用 raw（要 id / location）。
+    """
+    out = []
+    failed = []
+    for i, u in enumerate(units or []):
+        row = welearn_get_lessons(session, cid, uid, i, classid)
+        if row is None:
+            failed.append(i)
+            continue
+        unit_label = " ".join(str((u or {}).get(k, "") or "").strip()
+                              for k in ("unitname", "name")).strip() or f"单元 {i + 1}"
+        for c in row:
+            lt = _parse_hms(c.get("learntime"))
+            out.append({
+                "unit_idx": i,
+                "unit": unit_label,
+                "scoid": str(c.get("id", "") or ""),
+                "name": str(c.get("name", "") or "").strip() or "（未命名）",
+                "location": str(c.get("location", "") or ""),
+                "done": _lesson_done(c),
+                "visible": _lesson_visible(c),
+                "learntime": lt if lt is not None else 0,
+                "completetime": str(c.get("completetime", "") or ""),
+                "raw": c,
+            })
+    return out, failed
+
+
 def welearn_sco_requirements(session, cid, uid, classid, scoid, referer=None):
     """startsco160928 的响应会给出该课时的要求时长与已累计时长。
     返回 {"ok":bool, "timelitsec":int, "use_seconds":int, "review":bool, "error":str}
@@ -1230,44 +1281,87 @@ def thread_refresh_courses(app):
 
 
 def thread_fetch_units(app, cid):
-    """后台线程：获取课程的 uid/classid 和单元列表"""
+    """后台线程：获取课程的 uid/classid、单元列表，以及整门课的小节列表（v4.5）"""
     try:
-        app.message_queue.put({"type": "log", "text": "获取单元信息中..."})
+        app.message_queue.put({"type": "log", "text": "获取单元与小节信息中..."})
         uid, classid = welearn_get_course_info(app.session, cid)
         units = welearn_get_units(app.session, cid, uid)
-        app.message_queue.put({"type": "units_loaded", "uid": uid, "classid": classid, "units": units})
+        lessons, failed = fetch_course_lessons(app.session, cid, uid, classid, units)
+        app.message_queue.put({"type": "units_loaded", "cid": cid, "uid": uid,
+                               "classid": classid, "units": units,
+                               "lessons": lessons, "failed_units": failed})
     except Exception as e:
         app.message_queue.put({"type": "log_error", "text": f"获取单元失败: {e}"})
 
 
+def _default_selection(lessons):
+    """默认勾选：全部「已开放 且 未完成」的小节。"""
+    return {it["scoid"] for it in (lessons or []) if it.get("visible") and not it.get("done")}
 
-def _collect_lessons(app, only_unfinished):
-    """收集课时列表；返回 ([(unit_i, course), ...], error)"""
+
+def _collect_lessons(app, only_unfinished, refresh=False):
+    """收集要处理的小节；返回 ([(unit_i, course), ...], error)
+
+    v4.5：按「小节勾选」执行——只处理 app._selected_scids 里选中的小节。
+    refresh=True 时先从服务端重拉一次小节状态（完成状态以最新为准），
+    并给界面发 lessons_refreshed 让表格/汇总跟着更新。
+    """
     cid, uid, classid = app.selected_cid, app.uid, app.classid
-    unitidx = app.selected_unit_idx
+    err = None
+    lessons = list(getattr(app, "_scope_lessons", None) or [])
+    if refresh and cid and uid:
+        try:
+            fresh, failed = fetch_course_lessons(app.session, cid, uid, classid,
+                                                 getattr(app, "units", []) or [])
+        except Exception as e:
+            fresh, failed = [], []
+            err = f"小节列表刷新失败：{e}"
+        if fresh:
+            lessons = fresh
+            app.message_queue.put({"type": "lessons_refreshed", "cid": cid,
+                                   "lessons": fresh, "failed_units": failed})
+            if failed:
+                err = f"部分单元课时读取失败：{failed}（会话可能已过期）"
+        elif not lessons:
+            err = err or "小节列表为空：会话可能已过期，请重新登录后再试"
+
+    sel = getattr(app, "_selected_scids", None)
+    if lessons:
+        if sel is None:
+            sel = _default_selection(lessons)
+        out = []
+        for it in lessons:
+            if not it.get("visible"):
+                continue
+            if it.get("scoid") not in sel:
+                continue
+            if only_unfinished and it.get("done"):
+                continue
+            raw = it.get("raw") or {"id": it.get("scoid"), "location": it.get("location", "?")}
+            out.append((int(it.get("unit_idx", 0)), raw))
+        return out, err
+
+    # 兜底：连小节列表都没有（刷新失败且无缓存）→ 按单元直读，保证还能跑
+    unitidx = getattr(app, "selected_unit_idx", 0)
     unit_count = len(getattr(app, "units", []) or [])
-    if unitidx == 0:
-        unit_start, unit_end = 0, (unit_count or 20)
-    else:
-        unit_start, unit_end = unitidx - 1, unitidx
+    unit_start, unit_end = (0, (unit_count or 20)) if unitidx == 0 else (unitidx - 1, unitidx)
     out = []
     failed_units = []
     for i in range(unit_start, unit_end):
         if app.stop_requested:
             break
-        lessons = welearn_get_lessons(app.session, cid, uid, i, classid)
-        if lessons is None:
+        row = welearn_get_lessons(app.session, cid, uid, i, classid)
+        if row is None:
             failed_units.append(i)
             continue
-        for c in lessons:
-            visible = str(c.get('isvisible', 'true')).lower() != 'false'
-            done = ("已" in c.get('iscomplete', '')) and ("未" not in c.get('iscomplete', ''))
-            if not visible:
+        for c in row:
+            if not _lesson_visible(c):
                 continue
-            if only_unfinished and done:
+            if only_unfinished and _lesson_done(c):
                 continue
             out.append((i, c))
-    err = ("部分单元课时读取失败：%s（会话可能已过期）" % failed_units) if failed_units else None
+    if failed_units:
+        err = err or ("部分单元课时读取失败：%s（会话可能已过期）" % failed_units)
     return out, err
 
 
@@ -1301,14 +1395,18 @@ def _curriculum_worker(app):
     stats_lock = threading.Lock()
     counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0}
 
-    all_lessons, err = _collect_lessons(app, only_unfinished=True)
+    all_lessons, err = _collect_lessons(app, only_unfinished=True, refresh=True)
     total = len(all_lessons)
     app.message_queue.put({"type": "progress", "current": 0, "total": total})
 
     if err:
         app.message_queue.put({"type": "log_error", "text": f"✗ {err}"})
     if total == 0:
-        app.message_queue.put({"type": "log", "text": "没有需要完成的小节。"})
+        _sel = getattr(app, "_selected_scids", None)
+        if _sel is not None and len(_sel) == 0:
+            app.message_queue.put({"type": "log", "text": "没有勾选任何小节：点「选择小节…」勾上要跑的，再开始。"})
+        else:
+            app.message_queue.put({"type": "log", "text": "没有需要完成的小节。"})
         app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
                                "way2_ok": 0, "way2_fail": 0, "stopped": False})
         return
@@ -1562,14 +1660,17 @@ def _time_worker(app):
     errors = []
     processed = 0
 
-    all_lessons, err = _collect_lessons(app, only_unfinished=False)
+    all_lessons, err = _collect_lessons(app, only_unfinished=False, refresh=True)
     if err:
         app.message_queue.put({"type": "log_error", "text": f"✗ {err}"})
-    already_done = sum(1 for _i, c in all_lessons
-                       if "已" in c.get('iscomplete', '') and "未" not in c.get('iscomplete', ''))
+    already_done = sum(1 for _i, c in all_lessons if _lesson_done(c))
     total = len(all_lessons)
     if total == 0:
-        app.message_queue.put({"type": "log", "text": "没有可处理的课时。"})
+        _sel = getattr(app, "_selected_scids", None)
+        if _sel is not None and len(_sel) == 0:
+            app.message_queue.put({"type": "log", "text": "没有勾选任何小节：点「选择小节…」勾上要跑的，再开始。"})
+        else:
+            app.message_queue.put({"type": "log", "text": "没有可处理的课时。"})
         app.message_queue.put({"type": "time_complete", "errors": 0, "stopped": False})
         return
 
@@ -1810,6 +1911,17 @@ class WelearnApp:
         self.selected_unit_idx = 0
         self.uid = None
         self.classid = None
+
+        # 小节级勾选（v4.5）
+        self._scope_cid = None            # 当前小节缓存属于哪门课
+        self._scope_lessons = []          # 当前课程的小节列表（扁平 dict）
+        self._selected_scids = None       # None=小节还没加载；set=已勾选的小节 id
+        self._scope_customized = False    # 用户是否手动改过勾选（否则视为默认「全部未完成」）
+        self._scope_loading = False
+        self._lessons_by_cid = {}         # 每门课记住上次的勾选（切换课程不丢）
+        self._scope_dialog = None         # 「选择小节…」弹窗（Toplevel）
+        self._scope_dlg = None            # 弹窗内部状态
+        self._adv_open = False            # 「高级设置」是否展开
 
         # 登录模式
         self.login_mode = "cookie"
@@ -2168,15 +2280,12 @@ class WelearnApp:
                                          text_color=("#92400e", "#d6b370"))
         self.preset_label.pack(side="right")
 
-        for line in (
-            "· 平台记两笔账：①这节课有没有「完成」的勾 ②你到底学了多久",
-            "· 勾是提交时给的，好拿；学时是它自己数秒数，你报多少它都不认",
-            "· 但它允许几节课同时上，所以「同时开几路」是把总时间摊薄的唯一办法",
-        ):
-            ctk.CTkLabel(self.risk_frame, text=line, font=ctk.CTkFont(size=11),
-                         justify="left", wraplength=380,
-                         text_color=("#78350f", "#c9b48a")
-                         ).pack(anchor="w", padx=15, pady=1)
+        ctk.CTkLabel(self.risk_frame,
+                     text="· 平台记两笔账：完成看提交（好拿），学时由它自己数秒（报多少都不认）；\n"
+                          "  同时开几路是把总时间摊薄的唯一办法。",
+                     font=ctk.CTkFont(size=11), justify="left",
+                     text_color=("#78350f", "#c9b48a")
+                     ).pack(anchor="w", padx=15, pady=(0, 2))
 
         preset_row = ctk.CTkFrame(self.risk_frame, fg_color="transparent")
         preset_row.pack(fill="x", padx=15, pady=(0, 6))
@@ -2257,11 +2366,18 @@ class WelearnApp:
         self.btn_refresh.pack(side="left")
 
         row2 = ctk.CTkFrame(self.course_frame, fg_color="transparent")
-        row2.pack(fill="x", padx=15, pady=(0, 10))
-        ctk.CTkLabel(row2, text="选择单元:", width=70).pack(side="left")
-        self.unit_menu = ctk.CTkOptionMenu(row2, values=["请先选择课程"], width=400,
-                                           command=self._on_unit_selected)
-        self.unit_menu.pack(side="left", padx=(10, 10))
+        row2.pack(fill="x", padx=15, pady=(0, 4))
+        ctk.CTkLabel(row2, text="选择范围:", width=70).pack(side="left")
+        self.scope_label = ctk.CTkLabel(row2, text="请先选择课程", anchor="w",
+                                        font=ctk.CTkFont(size=12))
+        self.scope_label.pack(side="left", padx=(10, 10))
+        self.btn_scope = ctk.CTkButton(row2, text="选择小节…", width=110, height=28,
+                                       state="disabled", command=self._open_scope_dialog)
+        self.btn_scope.pack(side="left")
+        ctk.CTkLabel(self.course_frame,
+                     text="默认勾上全部「未完成」的小节；点「选择小节…」可按单元、关键字逐节挑。",
+                     font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")
+                     ).pack(anchor="w", padx=15, pady=(0, 8))
 
         # ── 任务设置面板（v3.3: 整合刷课+刷时长） ──
         self.task_frame = ctk.CTkFrame(self.home_scroll, corner_radius=12,
@@ -2298,8 +2414,18 @@ class WelearnApp:
         # 分隔线
         ctk.CTkFrame(self.task_frame, height=1, fg_color=("#e2e8f0", "#334155")).pack(fill="x", padx=15)
 
+        # ── 高级设置（默认折叠：当前档位已把常用参数配好） ──
+        self.adv_toggle_btn = ctk.CTkButton(
+            self.task_frame, text="⚙ 高级设置  ▸", anchor="w",
+            height=30, corner_radius=6, fg_color="transparent",
+            hover_color=("#e2e8f0", "#26334d"), text_color=("#475569", "#9fb3d1"),
+            font=ctk.CTkFont(size=12), command=self._toggle_adv_settings)
+        self.adv_toggle_btn.pack(fill="x", padx=15, pady=(4, 2))
+
+        self.adv_frame = ctk.CTkFrame(self.task_frame, fg_color="transparent")
+
         # ── 正确率设置（仅刷课模式显示） ──
-        self.rate_panel = ctk.CTkFrame(self.task_frame, fg_color="transparent")
+        self.rate_panel = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
         self.rate_panel.pack(fill="x", padx=15, pady=(6, 0))
         ctk.CTkLabel(self.rate_panel, text="正确率设置",
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 8))
@@ -2332,9 +2458,9 @@ class WelearnApp:
         self._on_rate_mode_change()
 
         # ── 时长 + 线程（共享） ──
-        ctk.CTkFrame(self.task_frame, height=1, fg_color=("#e2e8f0", "#334155")).pack(fill="x", padx=15, pady=(6, 0))
+        ctk.CTkFrame(self.adv_frame, height=1, fg_color=("#e2e8f0", "#334155")).pack(fill="x", padx=15, pady=(6, 0))
 
-        shared_panel = ctk.CTkFrame(self.task_frame, fg_color="transparent")
+        shared_panel = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
         self.shared_panel = shared_panel
         shared_panel.pack(fill="x", padx=15, pady=(10, 5))
         ctk.CTkLabel(shared_panel, text="时长与并发设置",
@@ -2519,6 +2645,11 @@ class WelearnApp:
             self._update_estimate()
         except Exception:
             pass
+        try:
+            self._refresh_adv_summary()
+            self._refresh_scope_summary()
+        except Exception:
+            pass
 
         # ── 日志已移至侧边栏 ──
 
@@ -2586,6 +2717,10 @@ class WelearnApp:
         except Exception:
             pass
         self._update_estimate()
+        try:
+            self._refresh_adv_summary()
+        except Exception:
+            pass
         # 记住这次选的档，下次开窗直接用它（否则每次回落到默认，参数和标签会对不上）
         try:
             if isinstance(self._config, dict):
@@ -2639,6 +2774,48 @@ class WelearnApp:
         except Exception:
             pass
 
+    def _toggle_adv_settings(self):
+        """展开/收起高级设置（正确率、时长、并发、单节上限）。"""
+        self._adv_open = not getattr(self, "_adv_open", False)
+        try:
+            if self._adv_open:
+                self.adv_frame.pack(fill="x", padx=0, pady=(0, 2), after=self.adv_toggle_btn)
+            else:
+                self.adv_frame.pack_forget()
+        except Exception:
+            pass
+        self._refresh_adv_summary()
+        try:
+            self.root.after(60, self._refresh_scrollregion)
+        except Exception:
+            pass
+
+    def _refresh_adv_summary(self):
+        """折叠时也把当前参数摘要写在按钮上，不展开也知道在跑什么。"""
+        try:
+            if self.rate_var.get() == "fixed":
+                rate = "固定 %d%%" % int(self.fixed_rate_entry.get())
+            else:
+                rate = "%d~%d%%" % (int(self.rand_min_entry.get()), int(self.rand_max_entry.get()))
+            if self.time_var.get() == "fixed":
+                dur = "%d 秒/节" % int(self.fixed_time_entry.get())
+            else:
+                dur = "%d~%d 秒/节" % (int(self.time_min_entry.get()), int(self.time_max_entry.get()))
+            lanes = int(self.threads_entry.get())
+            cap = int(getattr(self, "lesson_cap", 0) or 0)
+            cap_txt = "上限 %d 分" % (cap // 60) if cap else "不设上限"
+            mode = self.task_mode_var.get()
+            if mode == "timeonly":
+                summary = "时长 %s · %d 路 · %s" % (dur, lanes, cap_txt)
+            elif mode == "lessononly":
+                summary = "正确率 %s · 30~45 秒/节 · %d 路" % (rate, lanes)
+            else:
+                summary = "正确率 %s · %s · %d 路 · %s" % (rate, dur, lanes, cap_txt)
+            arrow = "▾" if getattr(self, "_adv_open", False) else "▸"
+            self.adv_toggle_btn.configure(text="⚙ 高级设置 · %s  %s" % (summary, arrow))
+        except Exception:
+            pass
+
     def _on_task_mode_change(self):
         """切换任务模式时显示/隐藏正确率面板"""
         mode = self.task_mode_var.get()
@@ -2651,6 +2828,15 @@ class WelearnApp:
                 self.rate_panel.pack(fill="x", padx=15, pady=(6, 0))
         else:
             self.rate_panel.pack_forget()
+        try:
+            self._update_estimate()
+            self._refresh_adv_summary()
+        except Exception:
+            pass
+        try:
+            self.root.after(60, self._refresh_scrollregion)
+        except Exception:
+            pass
 
     # ═══ 赞助页 ═══════════════════════════════════════
     def _build_donate_page(self):
@@ -2918,7 +3104,10 @@ class WelearnApp:
         self.btn_password_login.configure(state=state)
         self.btn_refresh.configure(state=state)
         self.course_menu.configure(state=state)
-        self.unit_menu.configure(state=state)
+        if running:
+            self.btn_scope.configure(state="disabled")
+        else:
+            self._refresh_scope_summary()
         self.btn_start_task.configure(state=state)
         self.btn_stop.configure(state=stop_state, text="⏹ 停止")
         color = "#38bdf8" if running else ("#64748b", "#94a3b8")
@@ -2954,19 +3143,47 @@ class WelearnApp:
             self._set_running(True, "正在登录...")
         threading.Thread(target=thread_login, args=(self,), daemon=True).start()
 
+    def _remember_scope(self):
+        """按课程记住小节列表与勾选，切课 / 重读不丢。"""
+        cid = getattr(self, "_scope_cid", None) or self.selected_cid
+        if not cid or self._selected_scids is None:
+            return
+        try:
+            self._lessons_by_cid[cid] = {"lessons": list(self._scope_lessons or []),
+                                         "selected": set(self._selected_scids),
+                                         "customized": bool(getattr(self, "_scope_customized", False))}
+            while len(self._lessons_by_cid) > 6:
+                self._lessons_by_cid.pop(next(iter(self._lessons_by_cid)))
+        except Exception:
+            pass
+
     def _on_course_selected(self, choice):
         for c in self.courses:
             if f'{c["per"]:>3}% {c["name"]}' == choice:
+                self._remember_scope()
                 self.selected_cid = str(c['cid'])
                 self.uid = None
                 self.classid = None
                 self.units = []
-                self.unit_menu.configure(values=["加载中..."])
-                self.unit_menu.set("加载中...")
+                self.selected_unit_idx = 0
+                self._scope_cid = self.selected_cid
+                cached = self._lessons_by_cid.get(self.selected_cid)
+                if cached:
+                    self._scope_lessons = list(cached["lessons"])
+                    self._selected_scids = set(cached["selected"])
+                    self._scope_customized = bool(cached.get("customized"))
+                else:
+                    self._scope_lessons = []
+                    self._selected_scids = None
+                    self._scope_customized = False
+                self._scope_loading = True
+                self._refresh_scope_summary()
+                self._refresh_scope_dialog()
                 threading.Thread(target=thread_fetch_units, args=(self, self.selected_cid), daemon=True).start()
                 return
 
     def _on_unit_selected(self, choice):
+        # v4.5：单元下拉框已换成「选择小节…」弹窗，保留此方法只为兼容旧调用
         if choice == "0. 按顺序完成全部单元":
             self.selected_unit_idx = 0
         else:
@@ -2975,6 +3192,373 @@ class WelearnApp:
                 if f'{status} {u["unitname"]} {u["name"]}' == choice:
                     self.selected_unit_idx = idx
                     return
+
+    # ═══ 小节级勾选（v4.5）═══════════════════════════════
+    def _refresh_scope_summary(self):
+        """刷新课程卡里的「已选 N 节（未完成 X · 已完成 Y / 共 T）」和按钮可用状态。"""
+        try:
+            if not self.selected_cid:
+                text, state = "请先选择课程", "disabled"
+            elif self._selected_scids is None:
+                if self._scope_loading or self.uid is None:
+                    text, state = "正在读取小节…", "disabled"
+                else:
+                    text, state = "还没读到小节，点「刷新」重试", "disabled"
+            else:
+                lessons = self._scope_lessons or []
+                total = len(lessons)
+                undone = sum(1 for it in lessons if it.get("visible") and not it.get("done"))
+                done_n = sum(1 for it in lessons if it.get("visible") and it.get("done"))
+                n = len(self._selected_scids or ())
+                text = f"已选 {n} 节（未完成 {undone} · 已完成 {done_n} / 共 {total}）"
+                state = "normal"
+            self.scope_label.configure(text=text)
+            if not getattr(self, "running", False):
+                self.btn_scope.configure(state=state)
+        except Exception:
+            pass
+
+    def _refresh_scope_after_run(self):
+        """跑完后重拉一次小节状态，让「已选 / 未完成 / 已完成」和表格跟着更新。"""
+        if self.selected_cid and self.uid and not getattr(self, "running", False):
+            self._scope_loading = True
+            threading.Thread(target=thread_fetch_units, args=(self, self.selected_cid), daemon=True).start()
+
+    def _scope_estimate_minutes(self, n):
+        """按当前模式 / 时长 / 并发，粗估处理 n 节要多久（分钟）。"""
+        try:
+            mode = self.task_mode_var.get()
+            if mode == "lessononly":
+                avg = 38
+            elif self.time_var.get() == "fixed":
+                avg = int(self.fixed_time_entry.get())
+            else:
+                avg = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
+        except Exception:
+            avg = 300
+        try:
+            lanes = max(1, int(self.threads_entry.get()))
+        except Exception:
+            lanes = 3
+        if n <= 0:
+            return 0
+        return max(1, int(round(avg * n / 60.0 / lanes)))
+
+    def _scope_tree_style(self):
+        """ttk.Treeview 配色（跟当前外观模式走）；返回当前是否暗色。"""
+        dark = ctk.get_appearance_mode() == "Dark"
+        bg = "#111a2c" if dark else "#ffffff"
+        fg = "#dbe6f5" if dark else "#1e293b"
+        head_bg = "#1a2740" if dark else "#e8eef7"
+        sel = "#2a4a7a" if dark else "#cfe3ff"
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Scope.Treeview", background=bg, fieldbackground=bg, foreground=fg,
+                        rowheight=27, borderwidth=0, font=("Microsoft YaHei UI", 10))
+        style.configure("Scope.Treeview.Heading", background=head_bg, foreground=fg,
+                        relief="flat", font=("Microsoft YaHei UI", 10, "bold"))
+        style.map("Scope.Treeview.Heading", background=[("active", head_bg)])
+        style.map("Scope.Treeview", background=[("selected", sel)],
+                  foreground=[("selected", fg)])
+        return dark
+
+    def _refresh_scope_dialog(self):
+        """小节数据更新后刷新已打开的弹窗（保留当前勾选）。"""
+        win = getattr(self, "_scope_dialog", None)
+        st = getattr(self, "_scope_dlg", None)
+        if win is None or st is None:
+            return
+        try:
+            if not win.winfo_exists():
+                self._scope_dialog = None
+                self._scope_dlg = None
+                return
+            fn = st.get("on_data")
+            if fn:
+                fn()
+        except Exception:
+            pass
+
+    def _open_scope_dialog(self):
+        if getattr(self, "running", False):
+            return
+        if not self.selected_cid or self._selected_scids is None:
+            self._log("[!] 还没读到小节列表：先登录并选择课程", "log_warning")
+            return
+        if self._scope_dialog is not None:
+            try:
+                if self._scope_dialog.winfo_exists():
+                    self._scope_dialog.lift()
+                    self._scope_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+            self._scope_dialog = None
+
+        dark = self._scope_tree_style()
+        c_bg = "#0f172a" if dark else "#f8fafc"
+        c_fg = "#e2e8f0" if dark else "#0f172a"
+        c_sub = "#94a3b8" if dark else "#64748b"
+        course_name = next((c.get("name", "") for c in self.courses
+                            if str(c.get("cid", "")) == str(self.selected_cid)), "")
+
+        win = ctk.CTkToplevel(self.root)
+        win.title(f"选择要刷的小节 — {course_name}" if course_name else "选择要刷的小节")
+        win.geometry("980x660")
+        win.minsize(820, 520)
+        win.configure(fg_color=c_bg)
+        win.transient(self.root)
+        self._scope_dialog = win
+
+        head = ctk.CTkFrame(win, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(head, text="选择要刷的小节", font=ctk.CTkFont(size=17, weight="bold"),
+                     text_color=c_fg).pack(side="left")
+        ctk.CTkLabel(head, text="点最左边那列「☐」或双击行来勾选 / 取消；未开放的小节勾不了",
+                     font=ctk.CTkFont(size=11), text_color=c_sub).pack(side="left", padx=(12, 0), pady=(6, 0))
+
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=(4, 4))
+        search_var = ctk.StringVar(value="")
+        search_entry = ctk.CTkEntry(bar, placeholder_text="搜索小节名 / 单元名…", width=230,
+                                    textvariable=search_var)
+        search_entry.pack(side="left")
+
+        unit_names = ["全部单元"]
+        seen = set()
+        for it in self._scope_lessons or []:
+            u = it.get("unit")
+            if u and u not in seen:
+                seen.add(u)
+                unit_names.append(u)
+        unit_var = ctk.StringVar(value="全部单元")
+        unit_filter = ctk.CTkOptionMenu(bar, values=unit_names, variable=unit_var,
+                                        width=240, height=28, font=ctk.CTkFont(size=11))
+        unit_filter.pack(side="left", padx=(8, 8))
+
+        only_undone = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(bar, text="只看未完成", variable=only_undone,
+                        font=ctk.CTkFont(size=12)).pack(side="left")
+
+        btn_reload = ctk.CTkButton(bar, text="↻ 重读", width=76, height=28, font=ctk.CTkFont(size=12))
+        btn_reload.pack(side="right")
+
+        act = ctk.CTkFrame(win, fg_color="transparent")
+        act.pack(fill="x", padx=16, pady=(2, 6))
+        batch_btns = []
+        for text in ("全选", "全不选", "反选", "只选未完成"):
+            b = ctk.CTkButton(act, text=text, width=88, height=26, font=ctk.CTkFont(size=12),
+                              fg_color=("#e2e8f0", "#1e2a44"), hover_color=("#cbd5e1", "#2a3a5c"),
+                              text_color=("#1e293b", "#dbe6f5"))
+            b.pack(side="left", padx=(0, 6))
+            batch_btns.append(b)
+        ctk.CTkLabel(act, text="（批量按钮只作用于当前筛选出来的行）",
+                     font=ctk.CTkFont(size=10), text_color=c_sub).pack(side="left", padx=(6, 0))
+
+        table_wrap = tk.Frame(win, bg=("#111a2c" if dark else "#ffffff"))
+        table_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        cols = ("check", "unit", "name", "status", "learntime", "done_at")
+        tree = ttk.Treeview(table_wrap, columns=cols, show="headings", selectmode="browse",
+                            style="Scope.Treeview")
+        tree.heading("check", text="选")
+        tree.heading("unit", text="单元")
+        tree.heading("name", text="小节")
+        tree.heading("status", text="状态")
+        tree.heading("learntime", text="已学")
+        tree.heading("done_at", text="完成时间")
+        tree.column("check", width=44, minwidth=40, anchor="center", stretch=False)
+        tree.column("unit", width=210, minwidth=120, anchor="w", stretch=False)
+        tree.column("name", width=360, minwidth=180, anchor="w", stretch=True)
+        tree.column("status", width=84, minwidth=70, anchor="center", stretch=False)
+        tree.column("learntime", width=84, minwidth=70, anchor="center", stretch=False)
+        tree.column("done_at", width=140, minwidth=110, anchor="center", stretch=False)
+        sb = ttk.Scrollbar(table_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tree.tag_configure("done", foreground=("#16a34a" if dark else "#15803d"))
+        tree.tag_configure("locked", foreground=("#64748b" if dark else "#94a3b8"))
+        tree.tag_configure("undone", foreground=("#e2e8f0" if dark else "#0f172a"))
+
+        foot = ctk.CTkFrame(win, fg_color="transparent")
+        foot.pack(fill="x", padx=16, pady=(0, 12))
+        foot_lbl = ctk.CTkLabel(foot, text="", font=ctk.CTkFont(size=12), text_color=c_sub)
+        foot_lbl.pack(side="left")
+        btn_ok = ctk.CTkButton(foot, text="确定", width=140, height=32,
+                               font=ctk.CTkFont(size=13, weight="bold"))
+        btn_ok.pack(side="right")
+        btn_cancel = ctk.CTkButton(foot, text="取消", width=80, height=32,
+                                   fg_color=("#e2e8f0", "#1e2a44"), hover_color=("#cbd5e1", "#2a3a5c"),
+                                   text_color=("#1e293b", "#dbe6f5"))
+        btn_cancel.pack(side="right", padx=(0, 8))
+
+        st = {"pending": set(self._selected_scids), "shown": [], "by_id": {}}
+        self._scope_dlg = st
+
+        def _sync_footer():
+            n = len(st["pending"])
+            btn_ok.configure(text=f"确定（已选 {n} 节）", state="normal" if n else "disabled")
+            if not self._scope_lessons:
+                foot_lbl.configure(text="小节还没读到（会话可能过期，点右上角「↻ 重读」）")
+                return
+            est = self._scope_estimate_minutes(n)
+            foot_lbl.configure(
+                text=f"共 {len(self._scope_lessons)} 节 · 当前筛选 {len(st['shown'])} 节 · 已选 {n} 节 · "
+                     f"预计约 {est} 分钟（按当前模式与并发粗估）")
+
+        def _render():
+            tree.delete(*tree.get_children())
+            kw = (search_var.get() or "").strip().lower()
+            uf = unit_var.get()
+            only = bool(only_undone.get())
+            shown = []
+            for it in (self._scope_lessons or []):
+                if uf and uf != "全部单元" and it.get("unit") != uf:
+                    continue
+                if only and (it.get("done") or not it.get("visible")):
+                    continue
+                if kw and kw not in ((it.get("name", "") + " " + it.get("unit", ""))).lower():
+                    continue
+                shown.append(it)
+            st["shown"] = shown
+            for it in shown:
+                sid = it["scoid"]
+                vis = bool(it.get("visible"))
+                mark = "☑" if sid in st["pending"] else ("—" if not vis else "☐")
+                status_txt = "已完成" if it.get("done") else ("未完成" if vis else "未开放")
+                tag = "done" if it.get("done") else ("locked" if not vis else "undone")
+                tree.insert("", "end", iid=sid, values=(
+                    mark, it.get("unit", ""), it.get("name", ""), status_txt,
+                    _fmt_sec_short(it.get("learntime")), it.get("completetime", "") or "—"),
+                    tags=(tag,))
+            _sync_footer()
+
+        def _load_from_cache():
+            by_id = {}
+            for it in (self._scope_lessons or []):
+                by_id[it["scoid"]] = it
+            st["by_id"] = by_id
+            st["pending"] = {s for s in st["pending"] if s in by_id and by_id[s].get("visible")}
+            _render()
+
+        st["on_data"] = _load_from_cache
+
+        def _sync_row(sid):
+            it = st["by_id"].get(sid)
+            if it is None:
+                return
+            mark = "☑" if sid in st["pending"] else ("—" if not it.get("visible") else "☐")
+            try:
+                tree.set(sid, "check", mark)
+            except Exception:
+                pass
+
+        def _toggle(sid):
+            it = st["by_id"].get(sid)
+            if it is None or not it.get("visible"):
+                return
+            if sid in st["pending"]:
+                st["pending"].discard(sid)
+            else:
+                st["pending"].add(sid)
+            _sync_row(sid)
+            _sync_footer()
+
+        def _batch(kind):
+            if kind == "all":
+                for it in st["shown"]:
+                    if it.get("visible"):
+                        st["pending"].add(it["scoid"])
+            elif kind == "none":
+                for it in st["shown"]:
+                    st["pending"].discard(it["scoid"])
+            elif kind == "invert":
+                for it in st["shown"]:
+                    if not it.get("visible"):
+                        continue
+                    sid = it["scoid"]
+                    if sid in st["pending"]:
+                        st["pending"].discard(sid)
+                    else:
+                        st["pending"].add(sid)
+            elif kind == "undone":
+                st["pending"] = {it["scoid"] for it in (self._scope_lessons or [])
+                                 if it.get("visible") and not it.get("done")}
+            _load_from_cache()
+
+        def _on_click(event):
+            if tree.identify_region(event.x, event.y) != "cell":
+                return
+            col = tree.identify_column(event.x)
+            row = tree.identify_row(event.y)
+            if not row:
+                return
+            if col == "#1":
+                _toggle(row)
+                return "break"
+
+        def _on_dclick(event):
+            col = tree.identify_column(event.x)
+            row = tree.identify_row(event.y)
+            if row and col != "#1":
+                _toggle(row)
+
+        def _reload_from_server():
+            if not self.selected_cid:
+                return
+            self._scope_loading = True
+            foot_lbl.configure(text="正在重读小节…")
+            threading.Thread(target=thread_fetch_units, args=(self, self.selected_cid), daemon=True).start()
+
+        def _close():
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._scope_dialog = None
+            self._scope_dlg = None
+
+        def _confirm():
+            if not st["pending"]:
+                return
+            self._selected_scids = set(st["pending"])
+            self._scope_customized = True
+            self._remember_scope()
+            self._refresh_scope_summary()
+            self._log(f"已选 {len(self._selected_scids)} 个小节")
+            _close()
+
+        def _cancel():
+            _close()
+
+        search_var.trace_add("write", lambda *_: _render())
+        unit_filter.configure(command=lambda _c: _render())
+        only_undone_cb = [w for w in bar.winfo_children() if isinstance(w, ctk.CTkCheckBox)][0]
+        only_undone_cb.configure(command=_render)
+        for i, k in enumerate(("all", "none", "invert", "undone")):
+            batch_btns[i].configure(command=lambda k=k: _batch(k))
+        btn_reload.configure(command=_reload_from_server)
+        btn_cancel.configure(command=_cancel)
+        btn_ok.configure(command=_confirm)
+        tree.bind("<Button-1>", _on_click)
+        tree.bind("<Double-1>", _on_dclick)
+        tree.bind("<space>", lambda e: (_toggle(tree.focus()), "break")[1] if tree.focus() else None)
+        tree.bind("<Return>", lambda e: _confirm())
+        win.bind("<Escape>", lambda e: _cancel())
+        win.protocol("WM_DELETE_WINDOW", _cancel)
+
+        _load_from_cache()
+        try:
+            win.after(80, lambda: (win.lift(), win.focus_force(), win.grab_set()))
+        except Exception:
+            pass
 
     def _on_rate_key(self, event=None):
         """正确率输入框只认 0~100 的整数，超了当场截成 100。"""
@@ -3010,6 +3594,10 @@ class WelearnApp:
             self.fixed_time_entry.configure(state="disabled")
             self.time_min_entry.configure(state="normal")
             self.time_max_entry.configure(state="normal")
+        try:
+            self._refresh_adv_summary()
+        except Exception:
+            pass
 
     def _on_refresh(self):
         self._set_running(True, "刷新课程列表...")
@@ -3027,6 +3615,12 @@ class WelearnApp:
                 self._log("[!] 还没选课程或单元：上面的下拉框里选一个再开始", "log_error")
             self.status_label.configure(text="● 等待登录 / 选择课程",
                                         text_color=("#b45309", "#e0b070"))
+            return
+        if self._selected_scids is None:
+            self._log("[!] 小节列表还在读取：稍等一下，或点课程旁的「刷新」重读", "log_error")
+            return
+        if not self._selected_scids:
+            self._log("[!] 还没勾选任何小节：点「选择小节…」勾上要跑的，再开始", "log_error")
             return
 
         mode = self.task_mode_var.get()  # curriculum / lessononly / timeonly
@@ -3141,8 +3735,20 @@ class WelearnApp:
             lanes = max(1, int(self.threads_entry.get()))
         except (ValueError, AttributeError):
             lanes = 1
-        est_h = avg_dur * cap / 3600.0 / lanes
-        msg = (f"本次最多处理 {cap} 个课时（单日上限），{lanes} 路并行\n"
+        _lessons = self._scope_lessons or []
+        _sel = self._selected_scids or set()
+        if mode == "timeonly":
+            planned = sum(1 for it in _lessons
+                          if it["scoid"] in _sel and it.get("visible"))
+        else:
+            planned = sum(1 for it in _lessons
+                          if it["scoid"] in _sel and it.get("visible") and not it.get("done"))
+        planned = min(planned, cap)
+        if planned <= 0:
+            self._log("[!] 勾选的小节里没有要处理的（都已完成或未开放）：换个单元或重选", "log_warning")
+            return
+        est_h = avg_dur * planned / 3600.0 / lanes
+        msg = (f"本次勾选 {len(_sel)} 个小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
                f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n\n"
                f"运行期间请保持窗口打开，可以最小化。\n"
                f"如果课时很多，建议分几天完成——一次性刷完更容易被平台隔天复核清掉。\n\n"
@@ -3351,9 +3957,50 @@ class WelearnApp:
             self._log(f"登录失败: {msg['error']}", "log_error")
             self._set_running(False, "就绪")
         elif t == "units_loaded":
+            if msg.get("cid") and str(msg["cid"]) != str(self.selected_cid):
+                return
             self.uid, self.classid, self.units = msg["uid"], msg["classid"], msg["units"]
-            self._populate_unit_menu()
-            self._log(f"获取单元成功，共 {len(self.units)} 个单元")
+            self._scope_loading = False
+            self._scope_cid = self.selected_cid
+            lessons = msg.get("lessons") or []
+            if lessons:
+                self._scope_lessons = lessons
+                default_sel = _default_selection(lessons)
+                prev = self._lessons_by_cid.get(str(self.selected_cid))
+                valid = {it["scoid"] for it in lessons if it.get("visible")}
+                if prev is not None and prev.get("customized"):
+                    kept = {s for s in prev.get("selected", set()) if s in valid}
+                    if self.task_mode_var.get() != "timeonly":
+                        kept -= {it["scoid"] for it in lessons if it.get("done")}
+                    self._selected_scids = kept
+                    self._scope_customized = True
+                else:
+                    # 没手动改过勾选：跟随默认「全部未完成」，有新冒出来的未完成也会自动勾上
+                    self._selected_scids = set(default_sel)
+                    self._scope_customized = False
+                self._remember_scope()
+            elif self._selected_scids is None:
+                self._scope_customized = False
+            self._log(f"获取成功，共 {len(self.units)} 个单元 · {len(lessons)} 个小节"
+                      + (f"（{len(msg.get('failed_units') or [])} 个单元没读到）" if msg.get("failed_units") else ""))
+            self._refresh_scope_summary()
+            self._refresh_scope_dialog()
+        elif t == "lessons_refreshed":
+            if msg.get("cid") and str(msg["cid"]) != str(self.selected_cid):
+                return
+            lessons = msg.get("lessons") or []
+            if lessons:
+                self._scope_lessons = lessons
+                sel = self._selected_scids
+                if sel is not None and self.task_mode_var.get() != "timeonly":
+                    done_ids = {it["scoid"] for it in lessons if it.get("done")}
+                    self._selected_scids = {s for s in sel if s not in done_ids}
+                self._remember_scope()
+                self._refresh_scope_summary()
+                self._refresh_scope_dialog()
+            if msg.get("failed_units"):
+                self._log(f"[!] 有 {len(msg['failed_units'])} 个单元的小节没读到（会话可能已过期）",
+                          "log_warning")
         elif t == "lesson_progress":
             self._lane_state[msg["lane"]] = {"loc": msg["loc"], "elapsed": msg["elapsed"],
                                              "target": msg["target"], "ts": time.time()}
@@ -3422,6 +4069,7 @@ class WelearnApp:
                 self._log("─" * 55)
                 self._log(f"🎉 刷课全部完成！共 {total} 节 | 成功 {msg['way1_ok']+msg['way2_ok']} 次", "log_success")
             self._set_running(False, "就绪")
+            self._refresh_scope_after_run()
         elif t == "task_finished":
             # 无论成功/异常，线程都发这个，保证控件不会永久灰掉
             if self.running:
@@ -3453,6 +4101,7 @@ class WelearnApp:
             except Exception:
                 pass
             self._set_running(False, "就绪")
+            self._refresh_scope_after_run()
 
     def _scroll_to_progress(self):
         """开始后自动滚到进度区，不用用户自己找。
@@ -3531,15 +4180,6 @@ class WelearnApp:
         if values:
             self.course_menu.set(values[0])
             self._on_course_selected(values[0])
-
-    def _populate_unit_menu(self):
-        values = ["0. 按顺序完成全部单元"]
-        for u in self.units:
-            status = "[已开放]" if u.get('visible') == 'true' else "[未开放]"
-            values.append(f'{status} {u["unitname"]} {u["name"]}')
-        self.unit_menu.configure(values=values)
-        self.unit_menu.set(values[0])
-        self.selected_unit_idx = 0
 
     def run(self):
         self.root.mainloop()
