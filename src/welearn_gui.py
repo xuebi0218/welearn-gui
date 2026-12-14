@@ -54,7 +54,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.4.3"
+APP_VERSION = "4.4.4"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -661,6 +661,22 @@ def _as_bool(v):
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+def _cap_rate_text(raw):
+    """把正确率输入框的文本规范成 0~100 的整数字符串。
+
+    返回 (规范化文本, 是否因超限被截断)。平台照单全收分数，
+    历史上有人把随机上限填成 900，结果被记成 900%。
+    """
+    txt = str(raw or "").strip()
+    if not txt:
+        return "", False
+    digits = "".join(ch for ch in txt if ch.isdigit())
+    val = int(digits[:3]) if digits else 0
+    capped = val > 100
+    if capped:
+        val = 100
+    return str(val), capped
 
 
 def _parse_hms(txt):
@@ -1271,6 +1287,13 @@ def _curriculum_worker(app):
     cid, uid, classid = app.selected_cid, app.uid, app.classid
     mycrate = app.curriculum_rate
     randommode = app.curriculum_random
+    # 正确率硬上限 100：平台照单全收分数，填 900 就会被记成 900%
+    if randommode:
+        _lo = _clamp(int(mycrate[0]), 0, 100)
+        _hi = _clamp(int(mycrate[1]), 0, 100)
+        mycrate = [min(_lo, _hi), max(_lo, _hi)]
+    else:
+        mycrate = _clamp(int(mycrate), 0, 100)
     duration = app.curriculum_duration
     random_duration = isinstance(duration, list)
     max_threads = _clamp(int(getattr(app, 'curriculum_max_threads', 4) or 4), 1, 8)
@@ -1345,6 +1368,7 @@ def _curriculum_worker(app):
                 app.stop_requested = True
                 return
             crate = random.randint(mycrate[0], mycrate[1]) if randommode else int(mycrate)
+            crate = _clamp(int(crate), 0, 100)
             dur = random.randint(duration[0], duration[1]) if random_duration else int(duration)
             _mode_tag = "只刷课" if getattr(app, "lesson_only", False) else "刷课"
             app.message_queue.put({"type": "log",
@@ -2302,6 +2326,9 @@ class WelearnApp:
         self.rand_max_entry.pack(side="left", padx=5)
         self.rand_max_entry.insert(0, "92")
         ctk.CTkLabel(rand_frame, text="%").pack(side="left")
+        for _e in (self.fixed_rate_entry, self.rand_min_entry, self.rand_max_entry):
+            _e.bind("<KeyRelease>", self._on_rate_key)
+            _e.bind("<FocusOut>", self._on_rate_key)
         self._on_rate_mode_change()
 
         # ── 时长 + 线程（共享） ──
@@ -2949,6 +2976,21 @@ class WelearnApp:
                     self.selected_unit_idx = idx
                     return
 
+    def _on_rate_key(self, event=None):
+        """正确率输入框只认 0~100 的整数，超了当场截成 100。"""
+        w = event.widget if event is not None else None
+        if w is None:
+            return
+        raw = w.get().strip()
+        if not raw:
+            return
+        fixed, capped = _cap_rate_text(raw)
+        if fixed != raw:
+            w.delete(0, "end")
+            w.insert(0, fixed)
+            if capped:
+                self._log("[!] 正确率最高 100%，已自动改成 100", "log_warning")
+
     def _on_rate_mode_change(self):
         if self.rate_var.get() == "fixed":
             self.fixed_rate_entry.configure(state="normal")
@@ -3076,6 +3118,9 @@ class WelearnApp:
                     lo, hi = int(self.rand_min_entry.get()), int(self.rand_max_entry.get())
                     if lo > hi:
                         self._log("[!] 随机正确率范围错误", "log_error")
+                        return
+                    if hi > 100:
+                        self._log("[!] 正确率最高 100%，请不要填超过 100 的值", "log_error")
                         return
                     self.curriculum_rate = [lo, hi]
                     self.curriculum_random = True
