@@ -80,6 +80,13 @@ pip install customtkinter requests Pillow
 python src/welearn_gui.py
 ```
 
+### 视频教程
+
+两条 v4.5.0 实机录制的短片，直接点开就能看（也在 [v4.5.0 Releases](https://github.com/xuebi0218/welearn-gui/releases/tag/v4.5.0) 的 Assets 里）：
+
+- [使用教程（3 分 02 秒）](https://github.com/xuebi0218/welearn-gui/releases/download/v4.5.0/WeLearn-GUI-v4.5.0-tutorial.mp4) —— 新版主页、按小节勾选、高级设置、开跑收尾
+- [常见问题答疑（3 分 25 秒）](https://github.com/xuebi0218/welearn-gui/releases/download/v4.5.0/WeLearn-GUI-v4.5.0-faq.mp4) —— Cookie 怎么取、exe 被拦、源码怎么跑、常见报错
+
 ### 登录
 
 1. 浏览器访问 [welearn.sflep.com](https://welearn.sflep.com/) 并登录
