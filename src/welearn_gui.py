@@ -847,6 +847,13 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     hb_count = 0
     next_hb = _next_hb_gap(0)
     reached = timer_target > 0 and base_total >= timer_target
+    if progress_cb:
+        try:
+            progress_cb({"elapsed": 0, "target": int(target),
+                         "timelitsec": timer_target, "base": base_total,
+                         "reached": reached})
+        except Exception:
+            pass
     while elapsed < target and not reached:
         if stop_check and stop_check():
             result["stopped"] = True
@@ -882,20 +889,29 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                            str(int(elapsed)), str(base_total + int(elapsed)),
                            timelitsec=timer_target,
                            endcaltime="true" if final_reached else "false")
+    if stop_check and stop_check():
+        result["stopped"] = True
+        result["note"] = "用户停止"
+
+    learned_total = base_total + int(elapsed)
+    result["base"] = base_total
+    result["elapsed"] = int(elapsed)
+    result["learned_total"] = learned_total
+
+    # 用户手动停止时，仅保留已学心跳时长，不强行提交 completed（避免制造"秒刷"记录）
+    if result["stopped"]:
+        result["verified"] = welearn_verify_learntime(session, cid, uid, classid, unitidx, scoid)
+        return result
 
     # ── 3. 提交 SCORM 数据 ──
     # 完成状态只看课件自报的 completion_status（studycourse.html:1823/1827），
     # 学时是另一列，由服务端墙钟累计。这里的 reached 只用于日志与心跳判定。
-    learned_total = base_total + int(elapsed)
     # 学时是否达到平台要求（仅用于日志/心跳判定，不再决定完成状态）
     if timer_target:
         reached_final = learned_total >= timer_target * 0.95
     else:
         reached_final = target == 0 or elapsed >= target * 0.95
     result["reached"] = reached_final
-    result["base"] = base_total
-    result["elapsed"] = int(elapsed)
-    result["learned_total"] = learned_total
 
     # 完成状态与学时解耦：平台判定「完成」只看 completion_status + progress_measure，
     # 与 timelitsec 无关；学时由心跳按墙钟累积，两者不该互相绑死。
@@ -1495,8 +1511,6 @@ def _curriculum_worker(app):
                                    "stopped": r["stopped"]})
             if r["stopped"]:
                 with stats_lock:
-                    counters["way1_ok" if r["way1"] else "way1_fail"] += 1
-                    counters["way2_ok" if r["way2"] else "way2_fail"] += 1
                     counters["stopped"] = counters.get("stopped", 0) + 1
                 app.message_queue.put({"type": "log_warning",
                                        "text": f'  ⏹ {loc} 已停止（本次 {r["elapsed"]}s，'
@@ -1510,7 +1524,7 @@ def _curriculum_worker(app):
             try:
                 if r["way1"] or r["way2"]:
                     _q = _quota_add(getattr(app, "_config", None), lessons=1,
-                                    seconds=int(r.get("learned_total") or 0))
+                                    seconds=int(r.get("elapsed") or 0))
                     if _q["lessons"] % 5 == 0:
                         app.message_queue.put({"type": "log",
                                                "text": f'📒 今日累计 {_q["lessons"]} 节 / '
@@ -1543,14 +1557,17 @@ def _curriculum_worker(app):
                         "type": "log_warning",
                         "text": f'  · 完成度已标记；但学时只有 {r["verified"] or 0}/{r["timelitsec"]}s，'
                                 f'缺 {max(1, need // 60)} 分钟。平台隔天按学时复核会打回，'
-                                f'跑完请用「刷课并计时」补一趟'})
+                                f'跑完请用「仅刷时长」补一趟'})
                 else:
                     app.message_queue.put({
                         "type": "log_warning",
                         "text": f'  · 已完成状态已记录；学时 {r["verified"] or 0}/{r["timelitsec"]}s，'
-                                f'还差约 {max(1, need // 60)} 分钟，下一轮会接着补'})
+                                f'还差约 {max(1, need // 60)} 分钟，后续可用「仅刷时长」接着补'})
         except Exception as e:
             app.message_queue.put({"type": "log_error", "text": f'  {tag_pre}✗ [异常] {loc} - {e}'})
+            app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
+                                   "elapsed": 0, "target": 0, "verified": None, "base": 0,
+                                   "way1": False, "way2": False, "stopped": False})
             with stats_lock:
                 counters["way1_fail"] += 1
                 counters["way2_fail"] += 1
@@ -1574,8 +1591,8 @@ def _curriculum_worker(app):
     def lane(lane_id):
         """一路独立浏览器：自己的 Session、自己的心跳节奏，抢剩余课时。"""
         session = _clone_session(app.session)
-        # 错峰启动：v4.4 从 0~12s 放宽到 0~45s，别让几路在同一秒起身（同秒并发是明显特征）
-        time.sleep(random.uniform(0, 45))
+        # 错峰启动：v4.4 从 0~12s 放宽到 0~45s，改用可中断休眠以便立即响应停止
+        _sleep_interruptible(random.uniform(0, 45), lambda: app.stop_requested)
         done_here = 0
         while not app.stop_requested:
             item = next_item()
@@ -1584,18 +1601,26 @@ def _curriculum_worker(app):
             unit_i, course = item
             process_one(unit_i, course, lane_id, session)
             done_here += 1
-            if cooldown_every and done_here % cooldown_every == 0:
+            if cooldown_every and done_here % cooldown_every == 0 and not app.stop_requested:
+                with cursor_lock:
+                    has_more = cursor[0] < total
+                if not has_more:
+                    return
                 rest = random.randint(cooldown_range[0], cooldown_range[1])
                 app.message_queue.put({"type": "log",
                                        "text": f'☕ L{lane_id + 1} 休息 {rest}s（降低集中完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
+                _sleep_interruptible(rest, lambda: app.stop_requested or cursor[0] >= total)
             # v4.4：长休息——每 N 节离场 20~60 分钟，把「一口气刷完」的形态打散
-            if big_every and done_here % big_every == 0:
+            if big_every and done_here % big_every == 0 and not app.stop_requested:
+                with cursor_lock:
+                    has_more = cursor[0] < total
+                if not has_more:
+                    return
                 rest = random.randint(big_range[0], big_range[1])
                 app.message_queue.put({
                     "type": "log",
                     "text": f'🛋 L{lane_id + 1} 长休息 {rest // 60} 分钟（模拟离开，压低连续完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
+                _sleep_interruptible(rest, lambda: app.stop_requested or cursor[0] >= total)
 
     threads = [threading.Thread(target=lane, args=(i,), daemon=True)
                for i in range(max_threads)]
@@ -1692,7 +1717,7 @@ def _time_worker(app):
 
     def lane(lane_id):
         session = _clone_session(app.session)
-        time.sleep(random.uniform(0, 12))
+        _sleep_interruptible(random.uniform(0, 12), lambda: app.stop_requested)
         while not app.stop_requested:
             item = next_item()
             if item is None:
@@ -1700,7 +1725,7 @@ def _time_worker(app):
             unit_i, course = item
             learn = random.randint(inputtime[0], inputtime[1]) if mode == 2 else int(inputtime)
             _time_one(app, cid, uid, classid, unit_i, course, learn, errors,
-                      lambda: counter[0], session=session)
+                      lambda: counter[0], session=session, lane_id=lane_id, errors_lock=cursor_lock)
             with cursor_lock:
                 counter[0] += 1
                 cur = counter[0]
@@ -1722,10 +1747,18 @@ def _time_worker(app):
                            "stopped": app.stop_requested})
 
 
-def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _processed, session=None):
+def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _processed,
+              session=None, lane_id=0, errors_lock=None):
     session = session or app.session
     loc = course.get("location", "?")
     scoid = course.get("id")
+    def _record_err():
+        if errors_lock:
+            with errors_lock:
+                errors.append(loc)
+        else:
+            errors.append(loc)
+
     app.message_queue.put({"type": "log", "text": f'[刷时长] {loc} → +{learntime}s 开始...'})
     try:
         blocked, why = welearn_check_gates(session, uid, cid)
@@ -1736,7 +1769,7 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
         cmi = welearn_time_init(session, cid, uid, scoid)
         if cmi is None:
             app.message_queue.put({"type": "log_error", "text": f'  [失败] {loc} - 初始化学习数据失败'})
-            errors.append(loc)
+            _record_err()
             return
         try:
             init_total = int(cmi.get('total_time') or 0)
@@ -1744,15 +1777,18 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
             init_total = 0
 
         req = welearn_sco_requirements(session, cid, uid, classid, scoid)
-        if req.get("timelitsec"):
-            deficit = max(0, req["timelitsec"] - req["use_seconds"])
+        timelitsec = int(req.get("timelitsec") or 0)
+        if timelitsec:
+            deficit = max(0, timelitsec - req["use_seconds"])
             if deficit and deficit < learntime:
                 learntime = deficit  # 只需补齐差额，不空等
-            if req["use_seconds"] >= req["timelitsec"]:
+            if req["use_seconds"] >= timelitsec:
                 app.message_queue.put({"type": "log",
-                                       "text": f'  [跳过] {loc} 已满足平台要求 {req["timelitsec"]}s'})
+                                       "text": f'  [跳过] {loc} 已满足平台要求 {timelitsec}s'})
                 return
 
+        app.message_queue.put({"type": "lesson_progress", "lane": lane_id, "loc": loc,
+                               "elapsed": 0, "target": int(learntime), "timelitsec": timelitsec})
         welearn_time_heartbeat(session, cid, uid, scoid, "0", str(init_total))
         elapsed = 0
         hb_count = 0
@@ -1769,6 +1805,8 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
                                        str(init_total + elapsed))
                 hb_count += 1
                 next_hb = elapsed + random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
+                app.message_queue.put({"type": "lesson_progress", "lane": lane_id, "loc": loc,
+                                       "elapsed": elapsed, "target": int(learntime), "timelitsec": timelitsec})
 
         welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
                                str(init_total + elapsed))
@@ -1777,15 +1815,23 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
                                    cmi.get('progress', '100'), cmi.get('crate', '0'),
                                    cmi.get('cstatus', 'completed'),
                                    str(elapsed), str(init_total + elapsed))
+        app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
+                               "elapsed": elapsed, "target": int(learntime),
+                               "verified": None, "base": init_total,
+                               "way1": ok, "way2": ok, "stopped": app.stop_requested})
         if ok:
             app.message_queue.put({"type": "log_success",
                                    "text": f'  [完成] {loc} (+{elapsed}s, {hb_count}次心跳, 累计{init_total + elapsed}s)'})
         else:
             app.message_queue.put({"type": "log_error", "text": f'  [失败] {loc} - 保存失败'})
-            errors.append(loc)
+            _record_err()
     except Exception as e:
         app.message_queue.put({"type": "log_error", "text": f'  [异常] {loc} - {e}'})
-        errors.append(loc)
+        app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
+                               "elapsed": 0, "target": int(learntime or 0),
+                               "verified": None, "base": 0,
+                               "way1": False, "way2": False, "stopped": False})
+        _record_err()
 
 
 def _load_config():
@@ -1953,6 +1999,7 @@ class WelearnApp:
         self._build_sidebar()
         self._build_content()
         self._build_statusbar()
+        self._install_touchpad_scroll()
         self._show_page("home")
         self.root.after(100, self._poll_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1962,6 +2009,176 @@ class WelearnApp:
         # 免责声明（从配置检查是否跳过）
         if not self._config.get("disclaimer_skip", False):
             self.root.after(300, self._show_disclaimer)
+
+    def _install_touchpad_scroll(self):
+        """适配 macOS Tk 9.0 触控板双指滚动（<TouchpadScroll> 事件）。
+
+        - 采用固定 ~60fps（16ms）帧节流合并事件，避免 macOS Aqua 下 after_idle 被连续滚动事件饿死；
+        - 一次性将滚动步长设为 1px，同时包装原 <MouseWheel> 保持实体鼠标滚轮原速度，避免每帧 configure；
+        - 光标停在页面内输入框（含 Cookie 文本框及其边框、CTkEntry）时流畅穿透滚动外层页面，
+          侧边栏日志框与小节弹窗 Treeview 保留原生滚动。
+        """
+        if sys.platform != "darwin":
+            return
+        try:
+            if float(tk.TkVersion) < 9.0:
+                return
+        except Exception:
+            return
+
+        pending = {}
+        flush_timer = [None]
+        last_flush = [0.0]
+        frame_sec = 0.016
+
+        def _unpack_delta(event):
+            raw = int(getattr(event, "delta", 0) or 0)
+            high = (raw >> 16) & 0xFFFF
+            dx = high if high < 0x8000 else high - 0x10000
+            low = raw & 0xFFFF
+            dy = low if low < 0x8000 else low - 0x10000
+            return dx, dy
+
+        def _flush():
+            flush_timer[0] = None
+            last_flush[0] = time.monotonic()
+            items = list(pending.items())
+            pending.clear()
+            for (canvas, orient), delta in items:
+                if not delta:
+                    continue
+                try:
+                    if orient == "vertical":
+                        if canvas.yview() != (0.0, 1.0):
+                            canvas.yview_scroll(-delta, "units")
+                    else:
+                        if canvas.xview() != (0.0, 1.0):
+                            canvas.xview_scroll(-delta, "units")
+                except Exception:
+                    pass
+
+        def _queue_scroll(sf, dx, dy):
+            orient = sf._orientation
+            delta = dy if orient == "vertical" else dx
+            if not delta:
+                return
+            key = (sf._parent_canvas, orient)
+            pending[key] = pending.get(key, 0) + delta
+            if flush_timer[0] is not None:
+                return
+            elapsed = time.monotonic() - last_flush[0]
+            if elapsed >= frame_sec:
+                _flush()
+            else:
+                delay_ms = max(1, int((frame_sec - elapsed) * 1000))
+                flush_timer[0] = self.root.after(delay_ms, _flush)
+
+        scrollables = []
+
+        def _patch_scrollable(sf):
+            canvas = sf._parent_canvas
+            canvas._ctk_scrollable_owner = sf
+            sf._parent_frame._ctk_scrollable_owner = sf
+            canvas.configure(yscrollincrement=1, xscrollincrement=1)
+            scrollables.append(sf)
+
+        def _on_mousewheel_compensate(event):
+            """yscrollincrement 保持 1px 避免 CanvasSetOrigin 舍入回弹；此处为实体鼠标滚轮补齐剩余 7px/3px。"""
+            d = int(getattr(event, "delta", 0) or 0)
+            if not d:
+                return
+            w = getattr(event, "widget", None)
+            for sf in scrollables:
+                try:
+                    if sf._check_if_valid_scroll(w):
+                        canvas = sf._parent_canvas
+                        if getattr(sf, "_shift_pressed", False):
+                            if canvas.xview() != (0.0, 1.0):
+                                canvas.xview_scroll(-d * 3, "units")
+                        else:
+                            if canvas.yview() != (0.0, 1.0):
+                                canvas.yview_scroll(-d * 7, "units")
+                        return
+                except Exception:
+                    pass
+
+        def _bind_textbox_passthrough(tb, sf):
+            """在 Text 类绑定之前拦截：页面内 Cookie 输入框直接穿透滚动外层，其余文本框到达边界后穿透。"""
+            text_w = tb._textbox
+            always_passthrough = (tb is getattr(self, "cookie_entry", None))
+
+            def _on_tb_scroll(event):
+                dx, dy = _unpack_delta(event)
+                if dy == 0 and dx == 0:
+                    return
+                if not always_passthrough:
+                    try:
+                        top, bottom = text_w.yview()
+                        if (dy > 0 and top > 0.0001) or (dy < 0 and bottom < 0.9999):
+                            return  # 交给 Tk 9.0 原生 Text <TouchpadScroll>
+                    except Exception:
+                        pass
+                _queue_scroll(sf, dx, dy)
+                return "break"
+
+            text_w.bind("<TouchpadScroll>", _on_tb_scroll, add=True)
+
+            if always_passthrough:
+                def _on_tb_wheel(event):
+                    if event.delta:
+                        try:
+                            if sf._parent_canvas.yview() != (0.0, 1.0):
+                                sf._parent_canvas.yview_scroll(-int(event.delta * 8), "units")
+                        except Exception:
+                            pass
+                        return "break"
+                text_w.bind("<MouseWheel>", _on_tb_wheel, add=True)
+
+        def _tag_scrollables(node, enclosing_sf=None):
+            try:
+                cur_sf = enclosing_sf
+                if isinstance(node, ctk.CTkScrollableFrame):
+                    _patch_scrollable(node)
+                    cur_sf = node
+                elif cur_sf is not None and isinstance(node, ctk.CTkTextbox):
+                    _bind_textbox_passthrough(node, cur_sf)
+                for ch in node.winfo_children():
+                    _tag_scrollables(ch, cur_sf)
+            except Exception:
+                pass
+
+        def _on_touchpad_scroll(event):
+            w = getattr(event, "widget", None)
+            cur = w
+            while cur is not None and not isinstance(cur, str):
+                # 仅在未命中滚动容器内 cookie_entry 时避让原生可滚控件
+                if isinstance(cur, (ttk.Treeview, ctk.CTkSlider)):
+                    return
+                if isinstance(cur, tk.Text):
+                    # 独立 Text（如侧边栏 log_text）交给原生 Text 类绑定；
+                    # 位于滚动容器内的 CTkTextbox._textbox 已在 widget 级处理并 break
+                    return
+                if isinstance(cur, ctk.CTkScrollbar):
+                    # 滚动条本身属于页面内 cookie_entry 时允许穿透，其余保留默认
+                    if getattr(cur, "master", None) is not getattr(self, "cookie_entry", None):
+                        return
+                if isinstance(cur, ctk.CTkScrollableFrame):
+                    dx, dy = _unpack_delta(event)
+                    _queue_scroll(cur, dx, dy)
+                    return
+                owner = getattr(cur, "_ctk_scrollable_owner", None)
+                if owner is not None:
+                    dx, dy = _unpack_delta(event)
+                    _queue_scroll(owner, dx, dy)
+                    return
+                cur = getattr(cur, "master", None)
+
+        try:
+            self.root.bind_all("<TouchpadScroll>", _on_touchpad_scroll, add=True)
+            self.root.bind_all("<MouseWheel>", _on_mousewheel_compensate, add=True)
+        except tk.TclError:
+            return
+        _tag_scrollables(self.root)
 
     def _save_prefs(self):
         """保存当前偏好到配置文件"""
@@ -2028,7 +2245,7 @@ class WelearnApp:
         info = ctk.CTkLabel(row, text="", anchor="w", font=ctk.CTkFont(size=10),
                             text_color=("#94a3b8", "#5f7396"))
         info.pack(side="left", padx=(6, 0))
-        self.lane_rows[lane_id] = {"dot": dot, "name": name, "bar": bar, "pct": pct, "info": info}
+        self.lane_rows[lane_id] = {"row": row, "dot": dot, "name": name, "bar": bar, "pct": pct, "info": info}
         self._refresh_scrollregion()
         return self.lane_rows[lane_id]
 
@@ -2051,39 +2268,52 @@ class WelearnApp:
             w["bar"].set(pct / 100.0)
             w["pct"].configure(text=f"{pct}%")
             if st.get("done"):
-                w["dot"].configure(text_color=("#16a34a", "#4ade80"))
-                w["info"].configure(text="已完成")
-                if hasattr(w["bar"], "set_colors"):
-                    w["bar"].set_colors(("#39d0a6", "#33c7b8", "#2fb3c9"))
+                status = st.get("status", "ok")
+                gain = st.get("gain")
+                if status == "stopped":
+                    w["dot"].configure(text="⏹", text_color=("#d97706", "#fbbf24"))
+                    w["info"].configure(text=(f"已停止 计入{gain}s" if gain is not None else "已停止"))
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
+                elif status == "fail":
+                    w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
+                    w["info"].configure(text="失败")
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#e2705c", "#d95b48", "#c94a3c"))
+                else:
+                    w["dot"].configure(text="●", text_color=("#16a34a", "#4ade80"))
+                    w["info"].configure(text=(f"完成 计入{gain}s" if gain is not None else "已完成"))
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#39d0a6", "#33c7b8", "#2fb3c9"))
                 continue
             idle = now - float(st.get("ts") or now)
             if hasattr(w["bar"], "set_colors"):
-                if idle > 120:
+                if idle > 150:
                     w["bar"].set_colors(("#e2705c", "#d95b48", "#c94a3c"))
-                elif idle > 45:
+                elif idle > 90:
                     w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
                 else:
                     w["bar"].set_colors(("#4cc9d6", "#5b8def", "#8b7cf0"))
             eta = max(0, tg - el)
             clock = f"{el // 60:02d}:{el % 60:02d}/{tg // 60:02d}:{tg % 60:02d}"
-            if running and idle > 120:
+            if running and idle > 150:
                 w["dot"].configure(text="◆", text_color=("#b45309", "#f0a35e"))
                 w["info"].configure(text=f"疑似中断 {int(idle)}s")
                 stalled.append(f"L{lane_id + 1}")
-            elif running and idle > 45:
+            elif running and idle > 90:
                 w["dot"].configure(text="◆", text_color=("#d97706", "#fbbf24"))
                 w["info"].configure(text=f"心跳超时 {int(idle)}s")
                 stalled.append(f"L{lane_id + 1}")
-            elif running and idle > 32:
+            elif running and idle > 65:
                 w["dot"].configure(text="◐", text_color=("#5b8def", "#7fa2f0"))
-                w["info"].configure(text=f"{clock} 等待心跳 {int(35 - idle)}s")
+                w["info"].configure(text=f"{clock} 等待心跳 {int(idle)}s")
             else:
                 w["dot"].configure(text="●", text_color=("#4cc9d6", "#5b8def"))
                 w["info"].configure(text=clock)
 
         if stalled:
             self.stall_label.configure(
-                text=f"{'、'.join(stalled)} 45 秒无心跳 · 超过 2 分钟可停止重试该节")
+                text=f"{'、'.join(stalled)} 90 秒无心跳 · 超过 2.5 分钟可停止重试该节")
         else:
             self.stall_label.configure(text="")
 
@@ -3657,50 +3887,51 @@ class WelearnApp:
                 self.threads_entry.delete(0, "end")
                 self.threads_entry.insert(0, str(want_threads))
 
-            # 时长参数（两种模式共用）
-            if self.time_var.get() == "fixed":
-                duration_val = int(self.fixed_time_entry.get())
-                if mode == "curriculum":
-                    self.curriculum_duration = duration_val
+            # 时长参数（刷课并计时 / 仅刷时长；只刷课模式固定使用 30~45s）
+            if mode != "lessononly":
+                if self.time_var.get() == "fixed":
+                    duration_val = int(self.fixed_time_entry.get())
+                    if mode == "curriculum":
+                        self.curriculum_duration = duration_val
+                    else:
+                        self.time_duration = duration_val
+                        self.time_mode = 1
                 else:
-                    self.time_duration = duration_val
-                    self.time_mode = 1
-            else:
-                lo, hi = int(self.time_min_entry.get()), int(self.time_max_entry.get())
-                if lo > hi:
-                    self._log("[!] 随机时长范围错误", "log_error")
-                    return
-                if lo == hi:
-                    # 选了「随机」却给同样的上下限，等于固定值——每节一秒不差才是最容易露的特征
-                    self._log(f"[!] 随机模式但上下限都是 {lo} 秒 = 固定值；"
-                              f"建议留 60~300 秒波动（社区同类工具建议 1~5 分钟）", "log_warning")
-                if mode == "curriculum":
-                    self.curriculum_duration = [lo, hi]
-                else:
-                    self.time_duration = [lo, hi]
-                    self.time_mode = 2
+                    lo, hi = int(self.time_min_entry.get()), int(self.time_max_entry.get())
+                    if lo > hi:
+                        self._log("[!] 随机时长范围错误", "log_error")
+                        return
+                    if lo == hi:
+                        # 选了「随机」却给同样的上下限，等于固定值——每节一秒不差才是最容易露的特征
+                        self._log(f"[!] 随机模式但上下限都是 {lo} 秒 = 固定值；"
+                                  f"建议留 60~300 秒波动（社区同类工具建议 1~5 分钟）", "log_warning")
+                    if mode == "curriculum":
+                        self.curriculum_duration = [lo, hi]
+                    else:
+                        self.time_duration = [lo, hi]
+                        self.time_mode = 2
 
-            # 时长范围校验
-            for v in ([duration_val] if self.time_var.get() == "fixed" else [lo, hi]):
-                if v < 30:
-                    self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
-                    return
-                if v > 600:
-                    self._log("[!] 单课时时长最多 2100 秒（给 30 分钟留 5 分钟波动余量）", "log_error")
-                    return
+                # 时长范围校验
+                for v in ([duration_val] if self.time_var.get() == "fixed" else [lo, hi]):
+                    if v < 30:
+                        self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
+                        return
+                    if v > 600:
+                        self._log("[!] 单课时时长最多 600 秒（与执行层单节上限保持一致）", "log_error")
+                        return
 
             # 并发路数（共用）
             max_threads = want_threads
             if max_threads > 4:
                 self._log(f"[!] {max_threads} 路并行：完成密度明显高于真人，被平台注意的概率上升",
                           "log_warning")
-            if mode == "curriculum":
+            if mode in ("curriculum", "lessononly"):
                 self.curriculum_max_threads = max_threads
             else:
                 self.time_max_threads = max_threads
 
-            # 正确率（仅刷课模式）
-            if mode == "curriculum":
+            # 正确率（刷课并计时 & 只刷课 共用）
+            if mode in ("curriculum", "lessononly"):
                 if self.rate_var.get() == "fixed":
                     r = int(self.fixed_rate_entry.get())
                     if not 50 <= r <= 100:
@@ -3710,8 +3941,8 @@ class WelearnApp:
                     self.curriculum_random = False
                 else:
                     lo, hi = int(self.rand_min_entry.get()), int(self.rand_max_entry.get())
-                    if lo > hi:
-                        self._log("[!] 随机正确率范围错误", "log_error")
+                    if lo > hi or lo < 50:
+                        self._log("[!] 随机正确率范围需在 50~100 且下限不大于上限", "log_error")
                         return
                     if hi > 100:
                         self._log("[!] 正确率最高 100%，请不要填超过 100 的值", "log_error")
@@ -3723,18 +3954,18 @@ class WelearnApp:
             return
 
         # 启动前确认：把"要跑多久"讲清楚
-        try:
-            if self.time_var.get() == "fixed":
-                avg_dur = int(self.fixed_time_entry.get())
-            else:
-                avg_dur = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
-        except ValueError:
-            avg_dur = 720
+        if mode == "lessononly":
+            avg_dur = 38
+        else:
+            try:
+                if self.time_var.get() == "fixed":
+                    avg_dur = int(self.fixed_time_entry.get())
+                else:
+                    avg_dur = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
+            except ValueError:
+                avg_dur = 720
         cap = self.daily_lesson_cap
-        try:
-            lanes = max(1, int(self.threads_entry.get()))
-        except (ValueError, AttributeError):
-            lanes = 1
+        lanes = max(1, max_threads)
         _lessons = self._scope_lessons or []
         _sel = self._selected_scids or set()
         if mode == "timeonly":
@@ -3747,22 +3978,18 @@ class WelearnApp:
         if planned <= 0:
             self._log("[!] 勾选的小节里没有要处理的（都已完成或未开放）：换个单元或重选", "log_warning")
             return
-        est_h = avg_dur * planned / 3600.0 / lanes
+        est_h = avg_dur * planned / 3600.0 / min(planned, lanes)
+        dur_hint = f"约 {avg_dur} 秒" if avg_dur < 60 else f"约 {avg_dur // 60} 分钟"
         msg = (f"本次勾选 {len(_sel)} 个小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
-               f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n\n"
+               f"单课时按{dur_hint}计算，满负荷约需 {est_h:.1f} 小时。\n\n"
                f"运行期间请保持窗口打开，可以最小化。\n"
                f"如果课时很多，建议分几天完成——一次性刷完更容易被平台隔天复核清掉。\n\n"
                f"现在开始吗？")
         if not messagebox.askyesno("确认开始", msg):
             return
 
-        try:
-            if self.time_var.get() == "fixed":
-                self._avg_lesson_sec = int(self.fixed_time_entry.get())
-            else:
-                self._avg_lesson_sec = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
-        except ValueError:
-            self._avg_lesson_sec = 720
+        self._avg_lesson_sec = avg_dur
+        self._active_lanes = lanes
 
         self._log("─" * 55)
         self.stop_requested = False
@@ -4007,34 +4234,43 @@ class WelearnApp:
             self._render_lanes()
         elif t == "lane_done":
             lane = msg["lane"]
+            stopped = bool(msg.get("stopped"))
+            ok_submit = bool(msg.get("way1") and msg.get("way2"))
             gain = 0
             try:
                 if msg.get("verified") is not None and msg.get("base") is not None:
                     gain = max(0, int(msg["verified"]) - int(msg.get("base") or 0))
-                else:
+                elif ok_submit:
                     gain = int(msg.get("elapsed") or 0)
             except Exception:
                 gain = 0
             self._earned_sec = getattr(self, "_earned_sec", 0) + gain
             self._done_count = getattr(self, "_done_count", 0) + 1
-            if msg.get("way1") and msg.get("way2"):
+            if ok_submit:
                 self._ok_count = getattr(self, "_ok_count", 0) + 1
-            else:
+            elif not stopped:
                 self._fail_count = getattr(self, "_fail_count", 0) + 1
                 self._fail_list = getattr(self, "_fail_list", [])
                 if msg.get("loc"):
                     self._fail_list.append(msg["loc"])
             st = self._lane_state.get(lane)
-            if st:
-                st["done"] = True
-                st["ts"] = time.time()
-                w = self.lane_rows.get(lane)
-                if w:
-                    w["dot"].configure(text="●", text_color=("#16a34a", "#4ade80"))
-                    w["bar"].set(1.0)
-                    w["pct"].configure(text="100%")
-                    w["info"].configure(text=f"完成 计入{gain}s")
-            self._refresh_stat_line()
+            new_loc = msg.get("loc") or "?"
+            if st is None or st.get("done") or (msg.get("loc") and msg["loc"] != st.get("loc")):
+                st = {
+                    "loc": new_loc,
+                    "elapsed": int(msg.get("elapsed") or 0),
+                    "target": max(1, int(msg.get("target") or 1)),
+                }
+                self._lane_state[lane] = st
+            st["done"] = True
+            st["ts"] = time.time()
+            st["gain"] = gain
+            st["status"] = "stopped" if stopped else ("ok" if ok_submit else "fail")
+            if not stopped and ok_submit:
+                st["elapsed"] = st.get("target") or int(msg.get("elapsed") or 0)
+            elif msg.get("elapsed") is not None:
+                st["elapsed"] = int(msg.get("elapsed") or 0)
+            self._render_lanes()
         elif t == "progress":
             current, total = msg["current"], msg["total"]
             self._task_total = total
@@ -4050,7 +4286,8 @@ class WelearnApp:
                 self.task_progress_label.configure(text=f"✅ 全部完成！共 {total} 个课时已处理", text_color="#27ae60")
             elif ratio > 0:
                 avg = getattr(self, "_avg_lesson_sec", 720)
-                eta_min = int(remaining * avg / 60)
+                lanes = max(1, min(remaining, int(getattr(self, "_active_lanes", 1) or 1)))
+                eta_min = int(remaining * avg / 60 / lanes)
                 eta = f"{eta_min} 分钟" if eta_min < 90 else f"{eta_min/60:.1f} 小时"
                 self.task_progress_label.configure(
                     text=f"⏳ 进度: {current}/{total} | 剩余 {remaining} 个 | 预计还需约 {eta}",
@@ -4094,7 +4331,7 @@ class WelearnApp:
                 self.result_sub.configure(
                     text=f"本次入账 {earned}s · 错误 {msg['errors']} 个")
                 self.result_hint.configure(
-                    text="时长按心跳墙钟累加，已逐节回读校验" if not msg["errors"]
+                    text="时长按本地心跳墙钟累加（未单独回读服务端）" if not msg["errors"]
                     else "有失败项：日志里看具体课时，可重跑")
                 self.result_retry.pack_forget()
                 self._refresh_scrollregion()
