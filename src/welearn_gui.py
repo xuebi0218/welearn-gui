@@ -2,9 +2,20 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.6.1: 修两处「心跳要等待 / 跑得慢」——① 单节目标曾被 deficit 抬到上限（预设 180s 实际跑 420s），
+      用户设的时长从未生效；② 心跳间隔 48~58s 却用 32/45s 画等待告警，正常节奏一直报警。
+      心跳回到 12~18s（实测服务端完全接受），UI 阈值同步放宽，并在每节开头立刻发一次心跳。
+v4.6: 根因修复——「记录被回退」的真正原因不是学时不够，而是交上去的记录自相矛盾
+      (progress=1 + scaled=900 + interactions=[])。据官方前端（studycourse.html /
+      lms.js / sco_main.js）反证：作答元素从 4 种补齐到官方 21 种、interaction id
+      改为 u{uuid}_{n}、progress/completion/scaled 全部按官方公式由元素统计派生、
+      补齐 tid/isend/removeNoCaptcha/updatecmitime、新增"交账自检"（回读平台实存数据
+      比对，连续 3 节不符自动停手）、新增 08:00–23:00 时段窗口。
+      详见 docs/ROOTCAUSE_rollback.md / docs/PLAN_v46.md。
 v4.4: 防打回加固——预设时长对齐平台 timelitsec（不再比平台要求短）、心跳从 20~32s
       改为贴着 60s 上限的 48~58s 带稀疏长尾（消除"精准 N 秒"机器特征）、错峰启动放宽到
       45s、新增每 N 节长休息、新增「学时账目」小结（平台要求/实际入账/缺口一目了然）。
+      （注：v4.6 已证明"时长对齐"这条前提是错的，timelitsec 是封顶不是门槛。）
 v3.2: 新增题目解析和答题记录提交功能。
 v3.3: 修复章节学习时长为0的bug，刷课模式支持多线程并发+真实学习时长。
 v3.4: 修复刷时长模式心跳未触发导致时长不增长的bug。
@@ -54,7 +65,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.6.1"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -611,20 +622,33 @@ def welearn_get_lessons(session, cid, uid, unitidx, classid):
 
 
 # ── 时长策略 ─────────────────────────────────────────
-# 平台每个课时都带 timelitsec（要求学习的秒数）。v4.5 实测 12 节样本恒为 1800s = 30min，
-# 并回传 useSeconds（该课时已累计的有效时长）。脚本按"缺口"补齐，而不是固定 60~120s，
-# 这样既不会因为"90 秒干完 18 分钟的活"被时钟流速校验命中，也不浪费多余时间。
-# v4.4：心跳节奏重做。
-# 平台要求「至少每 60 秒一次心跳」，v4.3 及以前用 20~32s——比平台更勤，
-# 但连续几百次精准 25 秒恰恰是最明显的人工指纹（真人不会这么规整）。
-# 现在贴着 60s 上限走：常态 48~58s，每 9~13 次来一次 ~70s 的长尾（模拟切走又切回）。
-# 长尾偶尔超一次不会丢时长，因为每节结束时补的那次心跳会把墙钟累计上去。
-HEARTBEAT_MIN = 48      # 常态心跳间隔下限（秒）
-HEARTBEAT_MAX = 58      # 常态心跳间隔上限（秒，不超过平台 60s 硬超时）
-HEARTBEAT_LONG = 70     # 长尾心跳间隔（秒），每 9~13 次出现一次
-HEARTBEAT_LONG_EVERY = (9, 13)
+# ★ v4.6 更正：`timelitsec` 是**上限**，不是"必须达标的下限"。
+#   官方 studycourse.html:1737 `useSeconds >= timelitsec → endcaltime=true` 是**封顶停表**；
+#   真实账号 199 行快照里 132 节「已完成」的学时中位仅 134 秒、82 节不足 300 秒，全部没被清。
+#   所以"学时不够"不是打回原因——打回原因是交上去的记录本身自相矛盾
+#   （progress=1 + scaled=900 + interactions=[]），见 docs/ROOTCAUSE_rollback.md。
+#   v4.5 曾据此把默认时长拉到 1800s，产量砍 2/3 却没解决问题，现已改回真实做题量级。
+#
+# 心跳节奏（v4.6 实测重定）：
+#   实测（测试账号 cid=2415）每 1 秒连发 8 次心跳，服务端每次都正常回 `ret:0` 并给 1~2 秒，
+#   **没有任何限流、没有 ret:1、ticket 恒为空**。也就是说"心跳失败/要等待"不是平台造成的。
+#   真正的原因有两个，都在我们自己这边：
+#     ① 间隔定在 48~58s（贴着平台 60s 上限），而 UI 把"32s 无心跳"就画成等待、
+#        45s 画成"心跳超时"——正常节奏必然一直在告警；
+#     ② 每节开头那次心跳的等待时间跟"本节剩余目标"走，单节目标 180~420s 时，
+#        第一节就要干等 48~58 秒才开始算，进度条一秒不动，看着就像卡住。
+#   现在：间隔回到 12~18s（平台侧完全接受，实测 1s 间隔都收），UI 阈值同步放宽，
+#   并且每节开头立刻发一次心跳（间隔 0 → 服务端给 1 秒），不再有开头空窗。
+HEARTBEAT_MIN = 12      # 常态心跳间隔下限（秒）
+HEARTBEAT_MAX = 18      # 常态心跳间隔上限（秒）
+HEARTBEAT_LONG = 26     # 长尾心跳间隔（秒），偶发一次，模拟短暂走神
+HEARTBEAT_LONG_EVERY = (7, 11)
+# UI 告警阈值（必须大于最长心跳间隔，否则正常节奏会一直报"等待/超时"）
+UI_HB_WAIT = 30         # 超过这么久没心跳 → 显示"等待心跳"
+UI_HB_SLOW = 75         # → 显示"心跳偏慢"
+UI_HB_STALL = 180       # → 显示"疑似中断"
 DURATION_CAP = 600      # 单课时最多等待（秒）：真实做题 3~6 分钟，留余量到 10 分钟
-# 注：实际目标还会被 startsco 返回的 timelitsec 截断（达标即停表），所以这里只是保险上限，留余量
+# 注：实际目标还会被 startsco 返回的 timelitsec **封顶**（到点停表），所以这里只是保险上限。
 
 
 def _next_hb_gap(hb_count=0):
@@ -706,6 +730,24 @@ def _fmt_sec_short(sec):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+# ── 时段窗口（v4.6）─────────────────────────────────
+# 依据：客户两次被判定学习异常都发生在 02:58 / 02:19；多所学校成文规定把
+# 「突击学习」「深夜集中完成」列为不良学习记录（见 docs/ROOTCAUSE_rollback.md §4）。
+# 夜里连轴跑是最容易被按天聚合的复核挑出来的形态，所以在入口就挡住。
+DAY_START_HOUR = 8      # 08:00
+DAY_END_HOUR = 23       # 23:00
+
+
+def in_active_window(ts=None):
+    """当前是否落在 08:00–23:00。返回 (ok, 说明)。"""
+    t = ts or time.localtime()
+    h = t.tm_hour
+    if DAY_START_HOUR <= h < DAY_END_HOUR:
+        return True, ""
+    return False, (f"现在是 {h:02d}:{t.tm_min:02d}，不在建议学习时段"
+                   f"（{DAY_START_HOUR:02d}:00–{DAY_END_HOUR:02d}:00）。")
+
+
 def fetch_course_lessons(session, cid, uid, classid, units):
     """拉取整门课所有单元的小节（平台 scoLeaves 本来就是小节粒度）。
 
@@ -739,12 +781,13 @@ def fetch_course_lessons(session, cid, uid, classid, units):
 
 
 def welearn_sco_requirements(session, cid, uid, classid, scoid, referer=None):
-    """startsco160928 的响应会给出该课时的要求时长与已累计时长。
-    返回 {"ok":bool, "timelitsec":int, "use_seconds":int, "review":bool, "error":str}
+    """startsco160928 的响应会给出该课时的要求时长、已累计时长与是否计分。
+    返回 {"ok","timelitsec","use_seconds","review","isscored","error"}
     """
     referer = referer or (f"https://welearn.sflep.com/Student/StudyCourse.aspx"
                           f"?cid={cid}&classid={classid}&sco={scoid}")
-    out = {"ok": False, "timelitsec": 0, "use_seconds": 0, "review": False, "error": ""}
+    out = {"ok": False, "timelitsec": 0, "use_seconds": 0, "review": False,
+           "isscored": True, "error": ""}
     try:
         resp = session.post(AJAX_SCO_URL,
                             data={"action": "startsco160928", "cid": cid, "scoid": scoid,
@@ -756,6 +799,10 @@ def welearn_sco_requirements(session, cid, uid, classid, scoid, referer=None):
         out["timelitsec"] = int(js.get("timelitsec") or 0)
         out["use_seconds"] = int(js.get("useSeconds") or 0)
         out["review"] = (js.get("enableview") == "true")
+        # configs.isscored 决定该 SCO 是否计分（官方 isScoredSco = configs.isscored=="true"）
+        cfg = js.get("configs") or {}
+        if isinstance(cfg, dict) and "isscored" in cfg:
+            out["isscored"] = _as_bool(cfg.get("isscored"))
     except Exception as e:
         out["error"] = str(e)
     return out
@@ -805,14 +852,17 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
 
     # ── 0. 解析课件题目（失败不阻塞）──
     questions = []
+    sco_info = {'elements': [], 'item_isscored': None, 'has_checking': False}
     try:
         template_url, _err = welearn_get_sco_addr(session, cid, scoid)
         if template_url:
             html = _fetch_sco_template(session, template_url)
             if html:
-                questions = parse_sco_questions(html)
+                sco_info = parse_sco(html)
+                questions = sco_info['elements']
     except Exception:
         pass
+    result["sco_info"] = sco_info
     result["questions"] = len(questions)
 
     try:
@@ -820,33 +870,59 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     except (TypeError, ValueError):
         crate_int = 88
 
-    if questions:
-        interactions_json, interactions_info = generate_interactions(questions, crate_int)
-    else:
-        interactions_json, interactions_info = [], ""
+    # interactions 统一在第 3 步按最终 crate 生成（这里只先解析，不重复生成）
+    interactions_json, interactions_info = [], ""
 
-    # ── 1. 读取平台要求时长，按缺口自适应 ──
+    # ── 1. 读取平台要求时长 ──
+    # ★ v4.6.1 重要修正：`timelitsec` 是**封顶**，不是"要补满的目标"。
+    #   旧逻辑 `if deficit > target: target = deficit` 是 v3.6「学时必须补满」时代的遗留，
+    #   v4.6 已证明学时不影响完成、也不是打回原因，但这段一直没删，后果是：
+    #   用户预设 180s，因为 deficit(1800-602=1198) 恒大于预设，target 每次都被抬到
+    #   单节上限 420s —— **用户设的时长从来没有生效过**，每节都白跑 7 分钟。
+    #   这就是"明明设了 3 分钟却要等很久"的真正原因。
+    #   现在：用户设定的时长就是目标，`timelitsec` 只用来封顶（到点停表）。
     req = welearn_sco_requirements(session, cid, uid, classid, scoid, referer)
     result["timelitsec"] = req["timelitsec"]
+    result["isscored"] = bool(req.get("isscored", True))
+    result["use_seconds"] = req["use_seconds"]
     target = max(int(learntime or 0), 0)
-    if adaptive and req["timelitsec"] > 0:
-        deficit = max(0, req["timelitsec"] - req["use_seconds"])
-        if deficit > target:
-            target = deficit
-    # 单节上限：平台要 30 分钟也不要一口气跑完，超限就分段补（更接近真人节奏）
+    # 自适应只在用户**没设**时长时兜底：给一个合理默认，而不是把 deficit 全部补满
+    if adaptive and target <= 0 and req["timelitsec"] > 0:
+        target = max(60, min(req["timelitsec"], 300))
+    # 单节上限：用户可调；0 表示不设上限
     if lesson_cap and target > lesson_cap:
         target = int(lesson_cap)
         result["capped"] = True
+    # timelitsec 封顶：这段计时到点就停，多等也不会再计
+    if req["timelitsec"] > 0:
+        remaining_to_cap = max(0, req["timelitsec"] - req["use_seconds"])
+        if target > remaining_to_cap:
+            target = remaining_to_cap
     target = _clamp(target, 0, duration_cap if duration_cap else DURATION_CAP)
     result["target"] = target
 
-    # ── 2. 等时长 + 心跳（贴着平台 60s 上限走，带长尾抖动；达标即停表）──
+    # ── 2. 等时长 + 心跳 ──
+    # v4.6：开头先发一次心跳（间隔≈0，实测服务端照样给 1 秒）。
+    # 旧版第一次心跳要等 48~58 秒才发，进度条那段完全不涨，看起来就像"卡住了/在等待"。
     base_total = req["use_seconds"]
     timer_target = req["timelitsec"] or 0
     elapsed = 0.0
     hb_count = 0
-    next_hb = _next_hb_gap(0)
+    hb_fail_streak = [0]      # 连续心跳失败计数（v4.6：失败不再静默）
     reached = timer_target > 0 and base_total >= timer_target
+    if not reached:
+        welearn_time_heartbeat(session, cid, uid, scoid, "0", str(base_total),
+                               timelitsec=timer_target, endcaltime="false")
+        hb_count += 1
+        if progress_cb:
+            try:
+                progress_cb({"elapsed": 0, "target": int(target),
+                             "timelitsec": timer_target, "base": base_total,
+                             "reached": False})
+            except Exception:
+                pass
+    next_hb = elapsed + _next_hb_gap(hb_count)
+
     while elapsed < target and not reached:
         if stop_check and stop_check():
             result["stopped"] = True
@@ -858,11 +934,22 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         if timer_target and base_total + elapsed >= timer_target:
             reached = True
         if elapsed >= next_hb or reached:
-            welearn_time_heartbeat(session, cid, uid, scoid,
-                                   str(int(elapsed)), str(base_total + int(elapsed)),
-                                   timelitsec=timer_target,
-                                   endcaltime="true" if reached else "false")
+            hb_ok = welearn_time_heartbeat(session, cid, uid, scoid,
+                                           str(int(elapsed)), str(base_total + int(elapsed)),
+                                           timelitsec=timer_target,
+                                           endcaltime="true" if reached else "false")
             hb_count += 1
+            if hb_ok:
+                hb_fail_streak[0] = 0
+            else:
+                # v4.6：心跳失败不再静默。连续失败说明会话真的掉了（票据被顶/登录失效），
+                # 这时继续空等只是白耗时间，应当立刻停下并告诉用户重新登录。
+                hb_fail_streak[0] += 1
+                if hb_fail_streak[0] >= 3:
+                    result["note"] = (f"连续 {hb_fail_streak[0]} 次心跳无响应"
+                                      f"（会话可能已被顶掉或过期），已停止本小节的等待")
+                    result["hb_failed"] = True
+                    break
             next_hb = elapsed + _next_hb_gap(hb_count)
             if progress_cb:
                 try:
@@ -884,10 +971,13 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                            endcaltime="true" if final_reached else "false")
 
     # ── 3. 提交 SCORM 数据 ──
-    # 完成状态只看课件自报的 completion_status（studycourse.html:1823/1827），
-    # 学时是另一列，由服务端墙钟累计。这里的 reached 只用于日志与心跳判定。
+    # ★ v4.6 重写：完成状态/进度/正确率**全部由 interactions 派生**，
+    #   不再写死 progress="1.00" + completed + scaled=crate。
+    #   官方公式见 sco_main.js（progressMeasure = 完成数/总数，scaled = 得分/权重和*100），
+    #   旧写法会交出「progress=1 + scaled=900 + interactions=[]」这种算不出来的账，
+    #   平台侧任何一次重算都会判为异常 → 这正是"隔天打回"的根因。
     learned_total = base_total + int(elapsed)
-    # 学时是否达到平台要求（仅用于日志/心跳判定，不再决定完成状态）
+    # 学时是否接近平台要求（仅用于心跳 endcaltime 与日志，不决定完成状态）
     if timer_target:
         reached_final = learned_total >= timer_target * 0.95
     else:
@@ -897,12 +987,62 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     result["elapsed"] = int(elapsed)
     result["learned_total"] = learned_total
 
-    # 完成状态与学时解耦：平台判定「完成」只看 completion_status + progress_measure，
-    # 与 timelitsec 无关；学时由心跳按墙钟累积，两者不该互相绑死。
-    # 走到这一步说明 startsco→心跳→setscoinfo 链路已经跑通，就如实报「已完成」。
-    cstatus_val = "completed"
-    progress_val = 1.0
-    progress_str = "1.00"
+    # ── 按官方 type 分派（sco_main.js）──
+    #   R.isScored          → "objective"     （et-item 上有 isscored）
+    #   0 === interactionIds.length → "no_interaction"  （没题，纯阅读/视频）
+    #   否则                 → "subjective"
+    # 官方对这三类的完成语义不同：
+    #   · no_interaction：**平台自己**在 3 秒后调 C(!0)，强制 progress=1 + completed
+    #     （`"no_interaction"!==R.type||...||(j=setTimeout(function(){C(!0),n.commit()},3e3))`）
+    #     所以这类课时报 completed 是平台的原生行为，不是我们编的。
+    #   · et-checking 存在时 100ms 后同样 C(!0)。
+    #   · objective：progress 与 scaled 由元素统计派生。
+    sco_info = result.get("sco_info") or {}
+    has_elements = len(questions) > 0
+    item_isscored = sco_info.get("item_isscored")
+    if item_isscored is None:
+        item_isscored = bool(result.get("isscored", True))
+    has_checking = bool(sco_info.get("has_checking"))
+
+    if item_isscored:
+        sco_type = 'objective'
+    elif not has_elements:
+        sco_type = 'no_interaction'
+    else:
+        sco_type = 'subjective'
+    result["sco_type"] = sco_type
+
+    if has_elements:
+        interactions_json, interactions_info, istats = generate_interactions(questions, crate_int)
+    else:
+        interactions_json, interactions_info = [], ""
+        istats = {"total": 0, "progress_total": 0, "scored": 0, "correct": 0,
+                  "progress": "0", "completion": "not_attempted",
+                  "scaled": "0", "raw": "0"}
+
+    if sco_type == 'objective':
+        cstatus_val = istats["completion"]
+        progress_str = istats["progress"]
+        scaled_val = istats["scaled"]
+    elif sco_type == 'no_interaction' or has_checking:
+        # 对齐官方 C(!0)：这类课时平台自己就标 completed + progress=1
+        cstatus_val = "completed"
+        progress_str = "1"
+        scaled_val = "0"          # 无客观题 → 官方从不算 scaled（保持 0，不虚报）
+    else:
+        # subjective（有元素但整节不计分）：如实反映"做完了但没分"
+        cstatus_val = istats["completion"]
+        progress_str = istats["progress"]
+        scaled_val = "0"
+
+    result["elements"] = istats["total"]
+    result["scored_elements"] = istats["scored"]
+    result["cmi_progress"] = progress_str
+    result["cmi_status"] = cstatus_val
+    result["cmi_scaled"] = scaled_val
+    # savescoinfo 的 progress 参数是 0~100 的百分比整数（不是 0~1）
+    progress_pct = str(int(round(float(progress_str) * 100))) if progress_str not in ('', None) else "0"
+
     now_utc = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
     data_obj = {
         "cmi": {
@@ -912,7 +1052,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
             "location": "",
             "exit": "",
             "progress_measure": progress_str,
-            "score": {"scaled": str(crate_int), "raw": str(crate_int), "min": "0", "max": "100"},
+            "score": {"scaled": scaled_val, "raw": istats["raw"], "min": "0", "max": "100"},
             "session_time": str(int(elapsed)),
             "success_status": "unknown",
             "total_time": str(learned_total),
@@ -938,9 +1078,12 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     if interactions_info:
         full_data += '[INTERACTIONINFO]' + interactions_info
 
+    # 官方 setscoinfo：tid=-1、isend 是 JS boolean（studycourse.html:2677/2683）
+    # 旧版发的是字符串 "False" 且缺 tid —— 类型与字段都对不上。
     resp1 = session.post(AJAX_SCO_URL,
                          data={"action": "setscoinfo", "cid": cid, "scoid": scoid,
-                               "uid": uid, "data": full_data, "isend": "False"},
+                               "uid": uid, "tid": "-1",
+                               "data": full_data, "isend": "false"},
                          headers=_build_headers(referer), timeout=20)
     result["way1"] = '"ret":0' in _text(resp1)
 
@@ -948,9 +1091,9 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
 
     resp2 = session.post(AJAX_SCO_URL,
                          data={"action": "savescoinfo160928", "cid": cid, "scoid": scoid,
-                               "uid": uid,
-                               "progress": str(int(round(progress_val * 100))),
-                               "crate": str(crate_int),
+                               "uid": uid, "tid": "-1",
+                               "progress": progress_pct,
+                               "crate": scaled_val,
                                "status": "unknown", "cstatus": cstatus_val, "trycount": "0",
                                "session_time": str(int(elapsed)),
                                "total_time": str(learned_total),
@@ -966,6 +1109,23 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         again = welearn_verify_learntime(session, cid, uid, classid, unitidx, scoid)
         if again is not None and again > (result["verified"] or 0):
             result["verified"] = again
+
+    # ── 5. 交账自检：平台存下来的账 vs 我们声称的账 ──
+    # ★ 这一步是 v4.6 新增的核心护栏。旧版从不回读 progress/interactions，
+    #   所以"交了空 interactions 却报 completed"这种矛盾，本地永远发现不了。
+    try:
+        ok, detail = welearn_selfcheck(session, cid, uid, scoid,
+                                       elements=istats["total"],
+                                       expect_interactions=len(interactions_json),
+                                       sco_type=sco_type)
+        result["selfcheck"] = ok
+        result["selfcheck_detail"] = detail
+    except Exception as e:
+        result["selfcheck"] = None
+        result["selfcheck_detail"] = str(e)
+
+    # 离开 SCO：清掉"待人工验证"标记（官方 EndSCO(true) 的行为）
+    welearn_end_sco(session, uid)
     return result
 
 
@@ -1044,10 +1204,14 @@ def welearn_check_gates(session, uid, cid=None):
 
 def welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
                            timelitsec=0, endcaltime="false"):
-    """心跳详情版：返回 {"ok","seconds","ticket","endcaltime"}。
-    seconds 是服务端授予的权威增量（ret==0 才会有），ret==1 表示计时被复位。
+    """心跳详情版：返回 {"ok","reset","seconds","ticket","endcaltime"}。
+
+    · ok    = 拿到了 ret==0（服务端承认这段计时）
+    · reset = ret==1（计时被复位，本段白等，需要重新 startsco）
+    · seconds = 服务端授予的权威增量（自己按墙钟算，客户端填什么都不认）
+    实测（v4.6）：ticket 恒为空串，服务端并不要求回带；隔 1s 连发也照常给秒，无限流。
     """
-    out = {"ok": False, "seconds": 0, "ticket": "", "endcaltime": False}
+    out = {"ok": False, "reset": False, "seconds": 0, "ticket": "", "endcaltime": False}
     try:
         resp = session.post(AJAX_SCO_URL,
                             data={'action': 'keepsco_with_getticket_with_updatecmitime',
@@ -1059,7 +1223,9 @@ def welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
                             headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
                             timeout=20)
         js = _last_json(_text(resp))
-        out["ok"] = (js.get("ret") == 0)
+        ret = js.get("ret")
+        out["ok"] = (ret == 0)
+        out["reset"] = (ret == 1)
         out["seconds"] = int(js.get("seconds") or 0)
         out["ticket"] = js.get("ticket") or ""
         out["endcaltime"] = _as_bool(js.get("endcaltime"))
@@ -1070,9 +1236,122 @@ def welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
 
 def welearn_time_heartbeat(session, cid, uid, scoid, session_time, total_time,
                            timelitsec=0, endcaltime="false"):
-    """刷时长模式：发送心跳包保持在线（薄封装，返回是否成功）"""
-    return welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
-                                  timelitsec=timelitsec, endcaltime=endcaltime)["ok"]
+    """刷时长模式：发送心跳包保持在线，返回是否成功。
+
+    v4.6：
+      · 返回值改为**真实成败**（以前恒返回 ok，失败也当成功，导致界面看不到问题）；
+      · `ret==1`（计时被复位）也算失败——它不是"正常响应"，而是本段计时被服务端丢掉，
+        继续按原目标等下去会白等；
+      · 心跳之后再补一条官方 `updatecmitime`（studycourse.html:2009-2065 官方是两条一起发）。
+    """
+    detail = welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
+                                    timelitsec=timelitsec, endcaltime=endcaltime)
+    welearn_update_cmi_time(session, cid, uid, scoid, session_time, total_time)
+    # ret==0 才算真正计时成功；ret==1 表示计时被复位，需重新 startsco
+    return bool(detail.get("ok")) and not detail.get("reset")
+
+
+def welearn_update_cmi_time(session, cid, uid, scoid, session_time, total_time):
+    """官方 action=updatecmitime（studycourse.html:2045-2063）。失败静默，不阻塞主流程。"""
+    try:
+        session.post(AJAX_SCO_URL,
+                     data={'action': 'updatecmitime', 'uid': uid, 'cid': cid, 'scoid': scoid,
+                           'total_time': total_time, 'session_time': session_time,
+                           'nocache': random.random()},
+                     headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
+                     timeout=20)
+    except Exception:
+        pass
+
+
+def welearn_end_sco(session, uid):
+    """离开 SCO 时清"待人工验证"标记，对应官方 EndSCO(true) 里的 removeNoCaptcha。
+
+    ★ 旧版一次都没发过这个请求（grep removeNoCaptcha = 0）。
+      平台侧那个标记只增不减，闸门会越攒越多——这是"越刷越容易被拦"的一个结构性原因。
+    """
+    try:
+        session.post(AJAX_SCO_URL,
+                     data={'action': 'removeNoCaptcha', 'uid': uid,
+                           'nocache': random.random()},
+                     headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
+                     timeout=15)
+    except Exception:
+        pass
+
+
+def welearn_read_cmi(session, cid, uid, scoid):
+    """回读服务端存的 cmi（getscoinfo_v7），用于"交账自检"。
+
+    返回 dict|None：{"completion":str,"progress":str,"scaled":str,"interactions":int,"total_time":str}
+    """
+    try:
+        resp = session.post(AJAX_SCO_URL,
+                            data={'action': 'getscoinfo_v7', 'uid': uid, 'cid': cid,
+                                  'scoid': scoid},
+                            headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
+                            timeout=15)
+        body = _text(resp)
+        if '学习数据不正确' in body:
+            return None
+        js = _last_json(body)
+        raw = js.get('comment') or ''
+        if not raw:
+            return None
+        cmi = json.loads(raw).get('cmi') or {}
+        inters = cmi.get('interactions') or []
+        return {
+            'completion': cmi.get('completion_status', ''),
+            'progress': str(cmi.get('progress_measure', '')),
+            'scaled': str((cmi.get('score') or {}).get('scaled', '')),
+            'interactions': len(inters) if isinstance(inters, list) else 0,
+            'total_time': str(cmi.get('total_time', '')),
+        }
+    except Exception:
+        return None
+
+
+def welearn_selfcheck(session, cid, uid, scoid, elements, expect_interactions,
+                      sco_type='objective'):
+    """交账自检：平台存下来的账，和我们声称的账，对不对得上。
+
+    判据（对应 docs/ROOTCAUSE_rollback.md §2.1 那份"算不出来"的 cmi）：
+      ① progress==1 却 interactions==0 且**本该有作答**（objective）→ 矛盾
+         （no_interaction / et-checking 是平台自己强制 completed 的合法形态，不判矛盾）
+      ② objective 且 interactions 条数 < 解析到的元素数 → 有元素没收进去
+      ③ scaled 超出 0~100 → 不可能值
+    返回 (ok:bool|None, detail:str)
+    """
+    cmi = welearn_read_cmi(session, cid, uid, scoid)
+    if cmi is None:
+        return None, "无法回读（会话或数据未就绪）"
+    try:
+        progress = float(cmi['progress'] or 0)
+    except (TypeError, ValueError):
+        progress = 0.0
+    try:
+        scaled = int(float(cmi['scaled'] or 0))
+    except (TypeError, ValueError):
+        scaled = 0
+
+    # ③ 先判不可能值（任何类型都不许越界）
+    if scaled < 0 or scaled > 100:
+        return False, f"正确率越界：scaled={cmi['scaled']}（官方值域 0~100）"
+
+    if sco_type == 'objective':
+        if progress >= 0.999 and elements > 0 and cmi['interactions'] == 0:
+            return False, (f"矛盾账：progress={cmi['progress']} 但 interactions=0"
+                           f"（本节解析到 {elements} 个作答元素）")
+        if elements > 0 and cmi['interactions'] < expect_interactions:
+            return False, (f"作答记录不全：平台存了 {cmi['interactions']} 条，"
+                           f"本节元素 {elements} 个")
+    else:
+        # no_interaction / subjective：平台侧本就没有作答记录，不能按 objective 判
+        if cmi['interactions'] > elements:
+            return False, (f"作答条数多于元素数：平台 {cmi['interactions']} 条，"
+                           f"元素 {elements} 个")
+    return True, (f"{sco_type} · progress={cmi['progress']} "
+                  f"interactions={cmi['interactions']} scaled={cmi['scaled']}")
 
 
 def welearn_time_finalize(session, cid, uid, scoid, progress, crate, cstatus,
@@ -1080,13 +1359,13 @@ def welearn_time_finalize(session, cid, uid, scoid, progress, crate, cstatus,
     """刷时长模式：保存最终学习数据（含累加后的学习时间）"""
     resp = session.post(AJAX_SCO_URL,
                         data={'action': 'savescoinfo160928', 'cid': cid, 'scoid': scoid,
-                              'uid': uid, 'progress': progress, 'crate': crate,
+                              'uid': uid, 'tid': '-1', 'progress': progress, 'crate': crate,
                               'status': 'unknown', 'cstatus': cstatus, 'trycount': '0',
                               'session_time': session_time, 'total_time': total_time,
                               'endcaltime': endcaltime, 'nocache': random.random()},
                         headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
                         timeout=15)
-    return '"ret":0' in resp.text
+    return '"ret":0' in _text(resp)
 
 
 # ── 题目解析 & Interactions 生成 ─────────────────────
@@ -1155,93 +1434,280 @@ def _fetch_sco_template(session, template_url):
         return None
 
 
+# ── 官方作答元素清单 ──────────────────────────────────
+# 逐字来自 sco_main.js 的 etItem 组件：
+#   w = "et-blank:not(et-multi-blank et-blank,et-tick-blank et-blank),et-multi-blank,
+#        et-choice,et-select,et-tof,et-recorder:not(et-media et-recorder),et-follow-me,
+#        et-talk,et-score-table,et-crossword:not([static]),et-tick-list,et-matching,
+#        et-sort,et-mindmap:not([static]),et-writing,et-translate,et-tick-list,
+#        et-tick-blank,et-checking,et-camera:not(et-media et-camera),et-media,
+#        et-multi-noinput"
+# 旧版只认 4 种（blank/tof/choice/select），视听说课里的 recorder / follow-me /
+# talk / writing / translate 全部漏掉 → interactions 交空数组，
+# 而 progress 却写 1.00、scaled 写 100/900，服务端一重算就是矛盾的账。
+#
+# 每种元素的标签名、是否参与进度、是否有正确答案、题型映射：
+#   kind    : 用于 SCORM type
+#   needs   : 是否需要正确答案才能作答（没有 key/g 的元素算"非计分/无键"）
+#   progress: 是否计入 progressTotal（[noprogress] 的不计）
+_SCO_ELEMENTS = [
+    # (正则标签,          scorm类型,      进度, 说明)
+    ('et-blank',         'fill-in',      True),   # 填空（含 notscored 变体）
+    ('et-multi-blank',   'fill-in',      True),   # 多空填空
+    ('et-choice',        'choice',       True),   # 单选/多选
+    ('et-select',        'choice',       True),   # 下拉选择
+    ('et-tof',           'true-false',   True),   # 判断
+    ('et-recorder',      'performance',  True),   # 录音
+    ('et-follow-me',     'performance',  True),   # 跟读
+    ('et-talk',          'performance',  True),   # 口语表达
+    ('et-score-table',   'performance',  True),   # 评分表
+    ('et-crossword',     'performance',  True),   # 填字
+    ('et-tick-list',     'choice',       True),   # 勾选列表
+    ('et-tick-blank',    'fill-in',      True),   # 勾选填空
+    ('et-matching',      'matching',     True),   # 匹配
+    ('et-sort',          'sequencing',   True),   # 排序
+    ('et-mindmap',       'performance',  True),   # 思维导图
+    ('et-writing',       'essay',        True),   # 写作
+    ('et-translate',     'essay',        True),   # 翻译
+    ('et-checking',      'performance',  True),   # 检查项
+    ('et-camera',        'performance',  True),   # 拍照
+    ('et-media',         'performance',  True),   # 媒体
+    ('et-multi-noinput', 'performance',  True),   # 无输入多选
+]
+
+# 这些标签会被更"具体"的标签包含，解析时要排除（对应官方 :not(...) 语义）
+_ELEMENT_EXCLUDE = {
+    'et-blank': ('et-multi-blank', 'et-tick-blank'),
+    'et-recorder': ('et-media',),
+    'et-camera': ('et-media',),
+}
+
+
+def _attr(attrs, name):
+    """从属性串里取某个布尔属性是否存在（HTML 布尔属性写法）。"""
+    return re.search(r'(?:^|\s)' + re.escape(name) + r'(?:\s|=|$|["\'])', attrs or '') is not None
+
+
+def _attr_val(attrs, name):
+    m = re.search(re.escape(name) + r'\s*=\s*"([^"]*)"', attrs or '')
+    if m:
+        return m.group(1)
+    m = re.search(re.escape(name) + r"\s*=\s*'([^']*)'", attrs or '')
+    return m.group(1) if m else None
+
+
+def parse_sco(html):
+    """解析 SCO 课件：返回 {'elements': [...], 'item_isscored': bool|None, 'has_checking': bool}。
+
+    `item_isscored` 对齐官方 `b = angular.isDefined(e.attr("isscored"))`（et-item 上的属性）。
+    `has_checking` 对应官方的 et-checking 特例分支（存在即 100ms 后自动完成）。
+    """
+    if not html:
+        return {'elements': [], 'item_isscored': None, 'has_checking': False}
+
+    segments = []
+    item_iter = list(re.finditer(r'<et-item\b([^>]*)>', html, re.DOTALL))
+    item_isscored = None
+    if item_iter:
+        for n, m in enumerate(item_iter):
+            attrs_i = m.group(1) or ''
+            # 只要有一个 et-item 标了 isscored，整个 SCO 就按计分处理（官方按 item 逐个判，
+            # 但我们提交的是 SCO 级 CMIData，取"存在即计分"更保守）
+            if _attr(attrs_i, 'isscored'):
+                item_isscored = True
+            elif item_isscored is None:
+                item_isscored = False
+            start = m.end()
+            end = item_iter[n + 1].start() if n + 1 < len(item_iter) else len(html)
+            segments.append((_attr_val(attrs_i, 'uuid'), html[start:end]))
+    else:
+        segments.append((None, html))
+
+    found = []
+    has_checking = False
+    for uuid, seg in segments:
+        for tag, _kind, _prog in _SCO_ELEMENTS:
+            skip = _ELEMENT_EXCLUDE.get(tag, ())
+            pat = r'<' + tag + r'\b([^>]*)>(.*?)</' + tag + r'>'
+            for m in re.finditer(pat, seg, re.DOTALL):
+                attrs, body = m.group(1) or '', m.group(2) or ''
+                if tag == 'et-checking':
+                    has_checking = True
+                if skip:
+                    if any(body.lstrip().startswith('<' + s) or
+                           re.search(r'<(' + '|'.join(skip) + r')\b', body) for s in skip):
+                        continue
+                found.append((uuid, m.start(), tag, attrs, body))
+
+    found.sort(key=lambda x: x[1])
+
+    elements = []
+    for i, (uuid, _pos, tag, attrs, body) in enumerate(found):
+        kind = next(k for t, k, _p in _SCO_ELEMENTS if t == tag)
+        has_key = _attr_val(attrs, 'key') is not None or _attr(attrs, 'g')
+        notscored = _attr(attrs, 'notscored')
+        in_progress = not _attr(attrs, 'noprogress')
+
+        answer = _attr_val(attrs, 'key')
+        if answer is None and tag == 'et-blank':
+            answer = unescape(re.sub(r'<[^>]+>', '', body)).strip()
+        if answer is None:
+            answer = _attr_val(attrs, 'g') or ''
+
+        elements.append({
+            'tag': tag,
+            'kind': kind,
+            'answer': answer,
+            'scored': bool(has_key and not notscored),
+            'progress': in_progress,
+            'uuid': uuid,
+            'index': i,
+            'has_key': bool(has_key),
+        })
+    return {'elements': elements, 'item_isscored': item_isscored,
+            'has_checking': has_checking}
+
+
 def parse_sco_questions(html):
+    """兼容旧调用：只要元素列表。
+
+    ★ 这个函数决定 interactions 条数。旧版只认 4 种标签 → 交空数组，
+      是"账算不出来"的根因（见 docs/ROOTCAUSE_rollback.md §2.3）。
     """
-    从 SCO HTML 模板解析题目和正确答案。
-    支持题型: <et-blank g> (填空), <et-tof key> (判断), <et-choice key> (选择)
-    返回 list[dict]: 每道题 {type, answer, text?}
+    return parse_sco(html)['elements']
+
+
+def _interaction_id(q):
+    """官方 interaction id 格式：`u{uuid}_{et-index}`（sco_main.js）。
+
+    没有 uuid（课件不是 et-item 结构）时，退回 `u{15位数字}_{序号}` 形状，
+    但绝不使用 `interaction_0` 这类课程包里不存在的名字——那是最直接的伪造痕迹。
     """
-    questions = []
+    uuid = q.get('uuid')
+    idx = int(q.get('index') or 0)
+    if uuid:
+        return f'u{uuid}_{idx}'
+    # 用元素本身的位置信息造一个稳定、形状合法的 id
+    seed = abs(hash((q.get('tag'), q.get('answer'), idx))) % (10 ** 15)
+    return f'u{seed:015d}_{idx}'
 
-    # ── 填空：<et-blank ...>答案</et-blank> ──
-    # 平台有四种写法：g / g notscored / noinput g / notscored multiline ... g
-    # 旧版只认 "<et-blank g>"，把 40/89 的填空（含 notscored）全漏掉了。
-    for m in re.finditer(r'<et-blank([^>]*)>(.*?)</et-blank>', html, re.DOTALL):
-        attrs, body = m.group(1), m.group(2)
-        if 'noinput' in attrs:
-            continue
-        answer = re.sub(r'<[^>]+>', '', body)
-        answer = unescape(answer).strip()
-        if not answer:
-            continue
-        questions.append({'type': 'blank', 'answer': answer,
-                          'scored': 'notscored' not in attrs})
 
-    # ── 判断: <et-tof key="t|f"> ──
-    for m in re.finditer(r'<et-tof\s+key="([tf])"', html, re.DOTALL):
-        questions.append({'type': 'tof', 'answer': m.group(1), 'scored': True})
-
-    # ── 选择: <et-choice key="..."> ──
-    for m in re.finditer(r'<et-choice[^>]*key="([^"]*)"', html, re.DOTALL):
-        questions.append({'type': 'choice', 'answer': m.group(1), 'scored': True})
-
-    # ── 开关/排序类: <et-select key="..."> ──
-    for m in re.finditer(r'<et-select[^>]*key="([^"]*)"', html, re.DOTALL):
-        questions.append({'type': 'choice', 'answer': m.group(1), 'scored': True})
-
-    return questions
+def _guess_wrong_response(q, i):
+    """给"答错"造一个形状合法的错误作答（不能是 wrong_answer_3 这种编译产物）。"""
+    kind = q.get('kind')
+    ans = (q.get('answer') or '').strip()
+    if kind == 'true-false':
+        return 'false' if ans.lower() in ('t', 'true', '1') else 'true'
+    if kind == 'choice':
+        # 课件 key 常是 "A" / "AB" / 逗号分隔，尽量换成另一个合法选项
+        if ans and ans.upper() in 'ABCDE':
+            return 'B' if ans.upper() == 'A' else 'A'
+        return 'A' if ans != 'A' else 'B'
+    if kind in ('matching', 'sequencing', 'matching ', 'essay'):
+        return ans[:1] and (ans[1:] or ans[:1]) or ' '
+    if kind == 'fill-in':
+        # 填空答错：给一个同长度的错误串，保持形态像人写的
+        return (ans[::-1] if len(ans) > 1 else (ans.lower() if ans.isupper() else ans.upper())) or ' '
+    return ' '
 
 
 def generate_interactions(questions, crate):
-    """
-    根据题目列表和正确率生成:
-    - interactions_json: SCORM cmi.interactions 数组
-    - interactions_info: [INTERACTIONINFO] 后面的字符串
+    """按官方公式生成 interactions + [INTERACTIONINFO]。
+
+    ★ 返回 (interactions_json, interactions_info, stats)
+      stats = {"total": 元素总数, "progress_total": 计入进度的元素数,
+               "scored": 计分元素数, "correct": 答对数,
+               "progress": progress_measure 字符串,
+               "completion": completion_status, "scaled": "0~100 整数"}
+
+    官方公式（sco_main.js，逐字对照）：
+      progress_measure = 已完成元素数 / progressTotal
+      scaled           = round(得分 / 权重和 * 100)        # 值域必然 0~100
+      completion_status= (c==1) ? "completed" : (c>0 ? "incomplete" : "not_attempted")
+
+    旧版写死 progress="1.00" + scaled=crate(可到 900) + interactions=[]，
+    三者互相矛盾——这就是平台"账算不出来→判异常"的根因。
     """
     interactions_json = []
     interactions_info_parts = []
 
-    for i, q in enumerate(questions):
-        scored = q.get('scored', True)
-        is_correct = scored and random.random() * 100 < crate
+    total = len(questions)
+    progress_total = sum(1 for q in questions if q.get('progress', True))
+    if progress_total <= 0:
+        progress_total = total
+    if progress_total <= 0:
+        progress_total = 1
 
-        if q['type'] == 'blank':
-            learner_response = q['answer'] if is_correct else 'wrong_answer_' + str(i)
-            result = 'correct' if is_correct else 'wrong'
-        elif q['type'] == 'tof':
-            learner_response = q['answer'] if is_correct else ('f' if q['answer'] == 't' else 't')
-            result = 'correct' if is_correct else 'wrong'
-        elif q['type'] == 'choice':
-            learner_response = q['answer'] if is_correct else (
-                'B' if q['answer'] == 'A' else 'A')
-            result = 'correct' if is_correct else 'wrong'
+    correct = 0
+    scored_n = 0
+    completed_n = 0
+    weight_sum = 0
+
+    for i, q in enumerate(questions):
+        scored = bool(q.get('scored'))
+        # 仅计分元素参与正确率；非计分元素一律按"已完成"计
+        if scored:
+            is_correct = random.random() * 100 < crate
+            scored_n += 1
+            weight_sum += 1
+            if is_correct:
+                correct += 1
+                learner_response = q.get('answer') or ' '
+                result = 'correct'
+            else:
+                learner_response = _guess_wrong_response(q, i)
+                result = 'wrong'
         else:
-            continue
-        if not scored:
-            learner_response = q['answer']
+            is_correct = True
+            learner_response = q.get('answer') or ' '
             result = 'neutral'
 
-        # SCORM interactions 对象
+        if q.get('progress', True):
+            completed_n += 1
+
+        iid = _interaction_id(q)
         scorm_obj = {
-            'id': f'interaction_{i}',
-            'type': q['type'],
-            'student_response': learner_response,
+            'id': iid,
+            'type': q.get('kind') or 'choice',
+            'learner_response': learner_response,
             'result': result,
             'weighting': '1',
         }
-        if is_correct or not scored:
-            scorm_obj['correct_responses'] = [{'pattern': q['answer']}]
+        if q.get('answer'):
+            scorm_obj['correct_responses'] = [{'pattern': q.get('answer')}]
         interactions_json.append(scorm_obj)
 
-        # interactionsInfo 单项
+        # [INTERACTIONINFO]：编号[]isShared[]isDifficult[]escape(答案)[]批阅结果
         interactions_info_parts.append(
-            f'{i}[]false[]false[]'
-            f'{_js_escape(learner_response)}[]'
-            f'{result}'
+            f'{i}[]false[]false[]{_js_escape(learner_response)}[]{result}'
         )
 
+    # ── 派生三个结构性字段（不是拍脑袋填的）──
+    ratio = completed_n / float(progress_total)
+    if ratio >= 0.999:
+        progress_str, completion = '1', 'completed'
+    elif ratio > 0:
+        progress_str = str(int(ratio)) if float(ratio).is_integer() else f'{ratio:.2f}'
+        completion = 'incomplete'
+    else:
+        progress_str, completion = '0', 'not_attempted'
+
+    scaled = int(round(correct / float(weight_sum) * 100)) if weight_sum > 0 else 0
+    scaled = max(0, min(100, scaled))
+    raw = scaled
+
     interactions_info = '$$'.join(interactions_info_parts)
-    return interactions_json, interactions_info
+    stats = {
+        'total': total,
+        'progress_total': progress_total,
+        'scored': scored_n,
+        'correct': correct,
+        'progress': progress_str,
+        'completion': completion,
+        'scaled': str(scaled),
+        'raw': str(raw),
+    }
+    return interactions_json, interactions_info, stats
 
 
 # ── 工作线程 ──────────────────────────────────────────
@@ -1395,6 +1861,19 @@ def _curriculum_worker(app):
     stats_lock = threading.Lock()
     counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0}
 
+    # v4.6：时段窗口。夜里连轴跑是"突击学习/深夜集中完成"的典型形态
+    # （客户两次被判定异常都在 02:00–03:00 之间），默认不在窗外开工。
+    _ok_win, _win_msg = in_active_window()
+    if not _ok_win and not getattr(app, "allow_offhours", False):
+        app.message_queue.put({"type": "log_warning",
+                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
+        app.message_queue.put({"type": "log",
+                               "text": "   要现在跑：设置里打开「允许非时段运行」，"
+                                       "或在弹窗里选「仍要现在跑」。"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
+        return
+
     all_lessons, err = _collect_lessons(app, only_unfinished=True, refresh=True)
     total = len(all_lessons)
     app.message_queue.put({"type": "progress", "current": 0, "total": total})
@@ -1451,6 +1930,10 @@ def _curriculum_worker(app):
     big_range = getattr(app, 'big_break_range', (1800, 3600))
     # v4.4：学时账目——跑完能直接说清「平台要求多少、实际入账多少、差在哪」
     gap_stat = {"lessons": 0, "need": 0, "got": 0}
+    # v4.6：自检失败计数。连续失败说明"解析层失效"（比如课件改版），
+    # 此时继续跑只会成批地交矛盾的账 → 停下来比跑完更有价值。
+    selfcheck_fail = [0]
+    SELFCHECK_FAIL_LIMIT = 3
 
     def process_one(unit_i, course, lane_id=0, session=None):
         if app.stop_requested:
@@ -1470,7 +1953,7 @@ def _curriculum_worker(app):
             dur = random.randint(duration[0], duration[1]) if random_duration else int(duration)
             _mode_tag = "只刷课" if getattr(app, "lesson_only", False) else "刷课"
             app.message_queue.put({"type": "log",
-                                   "text": f'{tag_pre}[{_mode_tag}] {loc} → 正确率 {crate}%，'
+                                   "text": f'{tag_pre}[{_mode_tag}] {loc} → 目标正确率 {crate}%，'
                                            f'至少学 {dur}s'})
             def _cb(info, _loc=loc, _lane=lane_id):
                 app.message_queue.put({"type": "lesson_progress", "lane": _lane,
@@ -1523,10 +2006,44 @@ def _curriculum_worker(app):
                 detail += f' / 学时上限{r["timelitsec"]}s'
             if r["verified"] is not None:
                 detail += f' / 回读{r["verified"]}s'
+            if r.get("elements"):
+                detail += f' / 作答元素{r["elements"]}个'
             tag = "log_success" if (r["way1"] and r["way2"]) else "log_error"
             ok_txt = "答题记录✓" if r["way1"] else "答题记录✗"
             sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
             app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
+
+            # ── v4.6：把「平台实际存了什么」摊开，而不是只报我们发了什么 ──
+            sc = r.get("selfcheck")
+            sc_detail = r.get("selfcheck_detail") or ""
+            if sc is True:
+                selfcheck_fail[0] = 0
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'  {tag_pre}自检✓ 平台存的是：{sc_detail}'})
+            elif sc is False:
+                with stats_lock:
+                    selfcheck_fail[0] += 1
+                    fails = selfcheck_fail[0]
+                app.message_queue.put({
+                    "type": "log_error",
+                    "text": f'  {tag_pre}自检✗ {sc_detail}'})
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'  {tag_pre}这节的账对不上：平台重算时会判异常。'
+                            f'（连续 {fails}/{SELFCHECK_FAIL_LIMIT} 次）'})
+                if fails >= SELFCHECK_FAIL_LIMIT:
+                    app.message_queue.put({
+                        "type": "log_error",
+                        "text": f'🛑 连续 {fails} 节自检失败——说明课件解析层失效'
+                                f'（可能改版了），继续跑只会成批交矛盾的账。已自动停手。'})
+                    app.stop_requested = True
+                    return
+            elif sc is None:
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'  {tag_pre}自检? {sc_detail}（无法回读，不判失败）'})
+
             # v4.4：学时账目累计（平台要求 vs 实际回读入账）
             if r["timelitsec"]:
                 with stats_lock:
@@ -1534,21 +2051,21 @@ def _curriculum_worker(app):
                     gap_stat["need"] += int(r["timelitsec"])
                     gap_stat["got"] += int(r["verified"] or 0)
 
+            # v4.6：时长不再是"必须达标"的门槛（timelitsec 是上限，不是下限），
+            # 所以这里只做提示，不再断言"隔天会被打回"。
             if r["timelitsec"] and (r["verified"] or 0) < r["timelitsec"]:
                 need = int(r["timelitsec"]) - int(r["verified"] or 0)
                 if lesson_only:
-                    # 只刷课模式故意只给 30~45s，学时必然有缺口——必须说清后果，
-                    # 否则用户第二天看到「打回未完成」会以为工具坏了。
                     app.message_queue.put({
                         "type": "log_warning",
-                        "text": f'  · 完成度已标记；但学时只有 {r["verified"] or 0}/{r["timelitsec"]}s，'
-                                f'缺 {max(1, need // 60)} 分钟。平台隔天按学时复核会打回，'
-                                f'跑完请用「刷课并计时」补一趟'})
+                        "text": f'  · 只刷课模式：学时 {r["verified"] or 0}s，'
+                                f'平台该节上限 {r["timelitsec"]}s。学时不是打回原因，'
+                                f'但"只看不学"形态仍可能被抽查，急用才这样跑'})
                 else:
                     app.message_queue.put({
-                        "type": "log_warning",
-                        "text": f'  · 已完成状态已记录；学时 {r["verified"] or 0}/{r["timelitsec"]}s，'
-                                f'还差约 {max(1, need // 60)} 分钟，下一轮会接着补'})
+                        "type": "log",
+                        "text": f'  · 学时 {r["verified"] or 0}s（平台该节上限 {r["timelitsec"]}s），'
+                                f'属正常区间；完成状态由作答记录决定，已按实际作答提交'})
         except Exception as e:
             app.message_queue.put({"type": "log_error", "text": f'  {tag_pre}✗ [异常] {loc} - {e}'})
             with stats_lock:
@@ -1660,6 +2177,14 @@ def _time_worker(app):
     errors = []
     processed = 0
 
+    # v4.6：时段窗口（同上，两个入口都挡）
+    _ok_win, _win_msg = in_active_window()
+    if not _ok_win and not getattr(app, "allow_offhours", False):
+        app.message_queue.put({"type": "log_warning",
+                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
+        app.message_queue.put({"type": "time_complete", "errors": 0, "stopped": True})
+        return
+
     all_lessons, err = _collect_lessons(app, only_unfinished=False, refresh=True)
     if err:
         app.message_queue.put({"type": "log_error", "text": f"✗ {err}"})
@@ -1756,7 +2281,8 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
         welearn_time_heartbeat(session, cid, uid, scoid, "0", str(init_total))
         elapsed = 0
         hb_count = 0
-        next_hb = random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
+        hb_fail = 0
+        next_hb = _next_hb_gap(1)
         while elapsed < learntime:
             if app.stop_requested:
                 app.message_queue.put({"type": "log_warning",
@@ -1765,21 +2291,43 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
             time.sleep(_rand_delay(1.0, 0.15))
             elapsed += 1
             if elapsed >= next_hb:
-                welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
-                                       str(init_total + elapsed))
+                _ok = welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
+                                             str(init_total + elapsed), timelitsec=req.get("timelitsec", 0))
                 hb_count += 1
-                next_hb = elapsed + random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX)
+                # v4.6：心跳失败不再静默空等，连续 3 次就停手（会话多半已经掉了）
+                hb_fail = 0 if _ok else hb_fail + 1
+                if hb_fail >= 3:
+                    app.message_queue.put({"type": "log_error",
+                                           "text": f'  ✗ {loc} 连续 {hb_fail} 次心跳无响应'
+                                                   f'（会话可能过期/被顶掉），已停止本节'})
+                    errors.append(loc)
+                    break
+                next_hb = elapsed + _next_hb_gap(hb_count)
 
         welearn_time_heartbeat(session, cid, uid, scoid, str(elapsed),
                                str(init_total + elapsed))
         hb_count += 1
+        # ★ v4.6：刷时长模式只累计学时，**不碰完成状态**。
+        #   旧版这里默认值写的是 'completed'/'100'——当 getscoinfo 读不到真实值时，
+        #   就会把一节"没做过题"的课时标成已完成，正好造出"完成但无作答"的矛盾账。
+        #   现在：读不到就保持 not_attempted / 0，只报学时。
+        _prog = cmi.get('progress') or '0'
+        _crate = cmi.get('crate') or '0'
+        _cstatus = cmi.get('cstatus') or 'not_attempted'
+        # crate 收进 0~100（平台存过 900 这种值）
+        try:
+            _crate = str(_clamp(int(float(_crate)), 0, 100))
+        except (TypeError, ValueError):
+            _crate = '0'
         ok = welearn_time_finalize(session, cid, uid, scoid,
-                                   cmi.get('progress', '100'), cmi.get('crate', '0'),
-                                   cmi.get('cstatus', 'completed'),
+                                   _prog, _crate, _cstatus,
                                    str(elapsed), str(init_total + elapsed))
+        # 离开 SCO：清掉"待人工验证"标记（官方 EndSCO(true) 的行为）
+        welearn_end_sco(session, uid)
         if ok:
             app.message_queue.put({"type": "log_success",
-                                   "text": f'  [完成] {loc} (+{elapsed}s, {hb_count}次心跳, 累计{init_total + elapsed}s)'})
+                                   "text": f'  [完成] {loc} (+{elapsed}s, {hb_count}次心跳, '
+                                           f'累计{init_total + elapsed}s)｜完成状态保持 {_cstatus}'})
         else:
             app.message_queue.put({"type": "log_error", "text": f'  [失败] {loc} - 保存失败'})
             errors.append(loc)
@@ -1947,8 +2495,10 @@ class WelearnApp:
         self.cooldown_range = (400, 900)
         self.big_break_every = 12          # v4.4：每 N 节来一次长休息
         self.big_break_range = (1800, 3600)
-        self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；实证真实做题 3~6 分钟，
-                                         # 设小于 1800 会导致本节永远补不满，T+1 被回滚
+        self.allow_offhours = False        # v4.6：默认不在 23:00–08:00 跑（深夜集中完成是明确异常特征）
+        self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；
+                                         # v4.6：timelitsec 是**上限**不是门槛（studycourse.html:1737
+                                         # 是"到了就停表"），所以这里按真实做题量级设，不再拉到 1800
 
         self._build_sidebar()
         self._build_content()
@@ -2058,32 +2608,33 @@ class WelearnApp:
                 continue
             idle = now - float(st.get("ts") or now)
             if hasattr(w["bar"], "set_colors"):
-                if idle > 120:
+                if idle > UI_HB_STALL:
                     w["bar"].set_colors(("#e2705c", "#d95b48", "#c94a3c"))
-                elif idle > 45:
+                elif idle > UI_HB_SLOW:
                     w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
                 else:
                     w["bar"].set_colors(("#4cc9d6", "#5b8def", "#8b7cf0"))
             eta = max(0, tg - el)
             clock = f"{el // 60:02d}:{el % 60:02d}/{tg // 60:02d}:{tg % 60:02d}"
-            if running and idle > 120:
+            if running and idle > UI_HB_STALL:
                 w["dot"].configure(text="◆", text_color=("#b45309", "#f0a35e"))
                 w["info"].configure(text=f"疑似中断 {int(idle)}s")
                 stalled.append(f"L{lane_id + 1}")
-            elif running and idle > 45:
+            elif running and idle > UI_HB_SLOW:
                 w["dot"].configure(text="◆", text_color=("#d97706", "#fbbf24"))
-                w["info"].configure(text=f"心跳超时 {int(idle)}s")
+                w["info"].configure(text=f"心跳偏慢 {int(idle)}s")
                 stalled.append(f"L{lane_id + 1}")
-            elif running and idle > 32:
+            elif running and idle > UI_HB_WAIT:
                 w["dot"].configure(text="◐", text_color=("#5b8def", "#7fa2f0"))
-                w["info"].configure(text=f"{clock} 等待心跳 {int(35 - idle)}s")
+                w["info"].configure(text=f"{clock} 等下次心跳 {int(idle)}s")
             else:
                 w["dot"].configure(text="●", text_color=("#4cc9d6", "#5b8def"))
                 w["info"].configure(text=clock)
 
         if stalled:
             self.stall_label.configure(
-                text=f"{'、'.join(stalled)} 45 秒无心跳 · 超过 2 分钟可停止重试该节")
+                text=f"{'、'.join(stalled)} 已 {UI_HB_SLOW}s 以上没有心跳 · "
+                     f"超过 {UI_HB_STALL}s 可停止并重试该节")
         else:
             self.stall_label.configure(text="")
 
