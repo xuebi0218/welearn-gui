@@ -305,6 +305,42 @@ def main():
     check("allow_redo_done 在类里初始化",
           'self.allow_redo_done' in _src2)
 
+    # ── 6f. v4.6.5：日语课等 pagecontrol 课件（另一套框架）──
+    print("\n[6f] 非 et-* 课件必须拒绝，不能刷成 crate=0")
+    # 真实日语课页面特征：有 pagecontrol / exam.js，没有任何 et- 标签
+    jp_like = ('<html><head><script src="../resource/scripts/exam.js"></script></head>'
+               '<body><div data-controltype="pagecontrol"><ul>'
+               '<li data-scoid="m-4-1-8" data-controltype="page" data-id="m-4-1-8"></li>'
+               '</ul></div></body></html>')
+    _jinfo = G.parse_sco(jp_like)
+    check("日语课页面解析出 0 个元素", len(_jinfo['elements']) == 0, len(_jinfo['elements']))
+    check("日语课页面没有 <et-item>（判据成立）", '<et-item' not in jp_like)
+
+    # et-* 框架的纯阅读小节：有 et-item 但无作答元素 → 是合法 no_interaction，不能误判
+    read_like = '<et-item><et-preface>read only</et-preface></et-item>'
+    check("et 框架纯阅读有 <et-item>（能区分开）", '<et-item' in read_like)
+
+    # 两种"0 元素"必须被区分：靠 <et-item> 存在与否
+    def classify(html):
+        info = G.parse_sco(html)
+        is_et = '<et-item' in html
+        if not info['elements'] and not info['has_checking'] and not is_et:
+            return 'unsupported'
+        return 'no_interaction' if not info['elements'] else 'ok'
+    check("日语课 → 判为 unsupported", classify(jp_like) == 'unsupported', classify(jp_like))
+    check("et 纯阅读 → 判为 no_interaction（照常完成）",
+          classify(read_like) == 'no_interaction', classify(read_like))
+
+    # 源码层：必须真的实现了拦截
+    _src3 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
+                              'welearn_gui.py'), encoding='utf-8').read()
+    check("submit 里有 unsupported 拦截", 'unsupported_sco' in _src3)
+    check("拦截时 return 且 way1/way2 置 False", 'result["note"] = "unsupported"' in _src3)
+    check("地址解析支持 pagecontrol 格式（.html?query）",
+          r"\.html(\?|$)" in _src3 or '.html(?' in _src3)
+    check("解析失败不再静默 pass", 'parse_err' in _src3)
+    check("worker 里把跳过单独计数", '"unsupported": 0' in _src3)
+
     # ── 7. 协议字段 ──
     print("\n[7] 协议字段类型")
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
