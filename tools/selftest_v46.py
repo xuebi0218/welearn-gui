@@ -129,6 +129,10 @@ def main():
             self.text = body
             self.encoding = 'utf-8'
 
+        def json(self):
+            import json as _j
+            return _j.loads(self.text)
+
     class FakeSession:
         def __init__(self, body):
             self.body = body
@@ -151,6 +155,155 @@ def main():
     ok2, detail2 = G.welearn_selfcheck(FakeSession(_json.dumps(good)), '1', '2', 's',
                                        elements=2, expect_interactions=2)
     check("正常账判为通过", ok2 is True, detail2)
+
+    # ── 6b. v4.6.2：cmi 说完成、但列表页说未完成 → 必须判失败（假通过修复）──
+    print("\n[6b] 双数据源：列表页说了算")
+    import welearn_gui as _G
+
+    def mk_session(cmi_body, list_iscomplete):
+        class S:
+            def __init__(self):
+                self.calls = 0
+
+            def post(self, *a, **kw):
+                d = kw.get('data') or (a[1] if len(a) > 1 else {})
+                act = (d or {}).get('action', '')
+                if act == 'getscoinfo_v7':
+                    return FakeResp(cmi_body)
+                if act == 'scoLeaves':
+                    return FakeResp(_json.dumps({'info': [
+                        {'id': 's', 'iscomplete': list_iscomplete,
+                         'learntime': '00:03:00', 'completetime': ''}]}))
+                if act == 'startsco160928':
+                    return FakeResp('{"ret":0,"timelitsec":1800,"useSeconds":180}')
+                return FakeResp('{"ret":0}')
+
+            def get(self, *a, **kw):
+                return FakeResp(_json.dumps({'info': [
+                    {'id': 's', 'iscomplete': list_iscomplete,
+                     'learntime': '00:03:00', 'completetime': ''}]}))
+        return S()
+
+    _cmi_ok = _json.dumps({'ret': 0, 'comment': _json.dumps({'cmi': {
+        'completion_status': 'completed', 'progress_measure': '1',
+        'score': {'scaled': '88'}, 'interactions': [{'id': 'u1_0'}, {'id': 'u1_1'}],
+        'total_time': '180'}})})
+
+    # 关键场景：cmi 全绿，但列表页还是「未完成」
+    s1 = mk_session(_cmi_ok, '未完成')
+    ok3, d3 = _G.welearn_selfcheck(s1, '1', '2', 's', elements=2, expect_interactions=2,
+                                   sco_type='objective', classid=9, unitidx=0)
+    check("cmi 绿但列表「未完成」→ 判失败（修复前的假通过）", ok3 is False, d3)
+    check("失败原因里点明列表页状态", '未完成' in str(d3), d3)
+
+    # 列表页也绿 → 通过
+    s2 = mk_session(_cmi_ok, '已完成')
+    ok4, d4 = _G.welearn_selfcheck(s2, '1', '2', 's', elements=2, expect_interactions=2,
+                                   sco_type='objective', classid=9, unitidx=0)
+    check("两源都绿 → 通过", ok4 is True, d4)
+
+    # 不传 classid 时退回旧行为（不崩）
+    ok5, d5 = _G.welearn_selfcheck(FakeSession(_cmi_ok), '1', '2', 's',
+                                   elements=2, expect_interactions=2)
+    check("不传 classid 时不崩且仍可用", ok5 is True, d5)
+
+    # ── 6c. isAutoCommit 二段式必须实现 ──
+    print("\n[6c] isAutoCommit 二段式补交")
+    _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
+                             'welearn_gui.py'), encoding='utf-8').read()
+    check("实现了 isAutoCommit 分支", 'isAutoCommit' in _src)
+    check("补交时 isend 传 true", '"isend": "true"' in _src)
+    check("补交后再落完成状态", '"way4"' in _src)
+    check("记录服务端回执原文便于排查", '"way2_raw"' in _src)
+
+    # ── 6d. v4.6.3：真实课件的 et-item 没有 isscored 属性（真机实测发现）──
+    print("\n[6d] 判型：以元素可计分为准，不看 et-item 属性")
+    # 真实 SCO 长这样：裸 <et-item>，里面全是带 g/key 的 et-blank
+    real_like = ('<et-item><et-sub-title></et-sub-title>'
+                 + '<et-blank g>w1</et-blank>' * 5 + '</et-item>')
+    _info = G.parse_sco(real_like)
+    _i, _s, _st = G.generate_interactions(_info['elements'], 88)
+    check("真实样式：item_isscored 为 False", _info['item_isscored'] is False, _info['item_isscored'])
+    check("真实样式：但元素层面有可计分的", _st['scored'] == 5, _st['scored'])
+    check("因此应判 objective（旧逻辑会误判 subjective → scaled 恒 0）",
+          _st['scored'] > 0, _st['scored'])
+    check("objective 时 scaled 落在 0~100 且非 0", 0 < int(_st['scaled']) <= 100, _st['scaled'])
+
+    # 对照：纯阅读小节（无作答元素）仍应是 no_interaction，scaled=0
+    _read = G.parse_sco('<et-item><et-preface>read only</et-preface></et-item>')
+    check("纯阅读小节无元素", len(_read['elements']) == 0)
+
+    # 对照：录音跟读类（有元素但都不计分）→ scored=0，scaled 保持 0 不虚报
+    _subj = G.parse_sco('<et-item><et-recorder></et-recorder><et-follow-me></et-follow-me></et-item>')
+    _i2, _s2, _st2 = G.generate_interactions(_subj['elements'], 88)
+    check("录音/跟读类无可计分元素", _st2['scored'] == 0, _st2['scored'])
+    check("无可计分时 scaled=0（不虚报正确率）", _st2['scaled'] == '0', _st2['scaled'])
+
+    # ── 6e. v4.6.4：crate=0 的补救链路 ──
+    print("\n[6e] 已完成但 crate=0 的补救")
+    # _needs_repair 判定
+    check("已完成 + crate=0 → 需修复",
+          G._needs_repair({"done": True, "raw": {"crate": "0"}}) is True)
+    check("已完成 + crate=0.0 → 需修复",
+          G._needs_repair({"done": True, "raw": {"crate": "0.0"}}) is True)
+    check("已完成 + crate=88 → 不需修复",
+          G._needs_repair({"done": True, "raw": {"crate": "88"}}) is False)
+    check("已完成 + crate 空 → 不需修复（真人的节也会空）",
+          G._needs_repair({"done": True, "raw": {"crate": ""}}) is False)
+    check("未完成 → 不需修复",
+          G._needs_repair({"done": False, "raw": {"crate": "0"}}) is False)
+
+    # 自检能识别 crate=0（这是上一轮漏掉的验收指标）
+    _cmi_ok2 = _json.dumps({'ret': 0, 'comment': _json.dumps({'cmi': {
+        'completion_status': 'completed', 'progress_measure': '1',
+        'score': {'scaled': '88'}, 'interactions': [{'id': 'u1_0'}, {'id': 'u1_1'}],
+        'total_time': '180'}})})
+
+    def mk2(crate_v):
+        class S:
+            def post(self, *a, **kw):
+                d = kw.get('data') or (a[1] if len(a) > 1 else {})
+                if (d or {}).get('action') == 'getscoinfo_v7':
+                    return FakeResp(_cmi_ok2)
+                return FakeResp('{"ret":0}')
+
+            def get(self, *a, **kw):
+                return FakeResp(_json.dumps({'info': [
+                    {'id': 's', 'iscomplete': '已完成', 'learntime': '00:03:00',
+                     'completetime': '2026-12-23 22:47:22', 'crate': crate_v,
+                     'learncount': '1'}]}))
+        return S()
+
+    okA, dA = _G.welearn_selfcheck(mk2('0'), '1', '2', 's', elements=2,
+                                   expect_interactions=2, sco_type='objective',
+                                   classid=9, unitidx=0)
+    check("已完成但 crate=0 → 自检判失败（旧版会漏报）", okA is False, dA)
+    check("失败原因点明 crate=0", 'crate=0' in str(dA) or '正确率是 0' in str(dA), dA)
+
+    okB, dB = _G.welearn_selfcheck(mk2('88'), '1', '2', 's', elements=2,
+                                   expect_interactions=2, sco_type='objective',
+                                   classid=9, unitidx=0)
+    check("crate=88 正常 → 自检通过", okB is True, dB)
+
+    # 列表读取要带回 crate/learncount
+    _ls = _G.welearn_read_lesson_state(mk2('0'), '1', '2', '9', 0, 's')
+    check("read_lesson_state 带回 crate", _ls and _ls.get('crate') == '0', _ls)
+
+    # include_done 参数存在且能放行已完成
+    import inspect as _insp
+    _sig = _insp.signature(G._collect_lessons)
+    check("_collect_lessons 支持 include_done", 'include_done' in _sig.parameters,
+          list(_sig.parameters))
+
+    # 保底停留：学满的节重刷不能零等待
+    _src2 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
+                              'welearn_gui.py'), encoding='utf-8').read()
+    check("学满重刷有保底停留（MIN_DWELL_WHEN_CAPPED）",
+          'MIN_DWELL_WHEN_CAPPED' in _src2)
+    check("_capped_out 时不让 reached 提前掐断循环",
+          '_capped_out and target > 0' in _src2 and 'if not _capped_out' in _src2)
+    check("allow_redo_done 在类里初始化",
+          'self.allow_redo_done' in _src2)
 
     # ── 7. 协议字段 ──
     print("\n[7] 协议字段类型")
@@ -202,7 +355,7 @@ def main():
         body_txt = "\n".join(body)
         guarded_ok = ('cstatus_val = "completed"' in body_txt
                       and 'progress_str = "1"' in body_txt)
-    check("completed/1 只出现在 no_interaction 分支（对齐官方 C(!0)）",
+    check("completed/1 只在 no_interaction 分支（对齐官方 C(!0)）",
           guarded_ok, {"guard_found": guard_line is not None, "body_ok": guarded_ok})
     check("no_interaction 分支注释指明官方出处（C(!0)）", 'C(!0)' in src)
     check('progress 由 istats 派生（objective 分支）',
