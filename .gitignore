@@ -53,3 +53,9 @@ tools/_build.log
 docs/recon/*.json
 docs/recon/summary_*.md
 tools/cookie.txt
+
+# 凭据（父目录，双保险：万一仓库范围上移也不要抓进来）
+../测试账号/
+测试账号/
+账号密码.txt
+*.credentials

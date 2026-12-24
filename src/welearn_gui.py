@@ -2,6 +2,18 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.6.4: 补上「已完成但正确率为 0」的补救入口。以前 only_unfinished 会把已完成节从队列里丢掉，
+      用户勾了也跑不到，于是 crate=0 的坏数据永远修不了。现在：① 已完成节可重刷（勾选即生效，
+      启动前明示）；② 新增「只选需修复」一键勾出 crate=0 的节；③ 自检把 crate 列纳入判据；
+      ④ 学时已满的节重刷时给 40 秒保底停留，避免 startsco→setscoinfo 墙钟≈0 被判数据不正确。
+v4.6.3: 真机实测又挖出两个问题——① 判型依据错了：真实课件的 <et-item> 没有 isscored 属性，
+      导致所有有题小节被误判 subjective，scaled 从不提交，平台上 crate 列留 0（真人 80~100）。
+      现改为按元素可计分性判型，实测平台侧正确记下 crate=80。
+      ② 自检与提交链已在真实账号端到端验证：未完成→已完成，completetime 落库。
+v4.6.2: 修「本地显示已完成、平台侧还是未完成」——① 自检只读 cmi，与列表页不同源，
+      导致 cmi 绿而列表页仍「未完成」时也报通过（假通过）；现在直接读 scoLeaves 的
+      iscomplete，列表页说了算。② 官方 isAutoCommit 二段式补交从未实现（只发 isend=false），
+      服务端一直在等第二次提交；现已补上。③ 界面不再一律显示「已完成」，按自检结果区分。
 v4.6.1: 修两处「心跳要等待 / 跑得慢」——① 单节目标曾被 deficit 抬到上限（预设 180s 实际跑 420s），
       用户设的时长从未生效；② 心跳间隔 48~58s 却用 32/45s 画等待告警，正常节奏一直报警。
       心跳回到 12~18s（实测服务端完全接受），UI 阈值同步放宽，并在每节开头立刻发一次心跳。
@@ -65,7 +77,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.6.1"
+APP_VERSION = "4.6.4"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -601,22 +613,38 @@ def welearn_get_units(session, cid, uid):
         raise ValueError(f"单元列表解析失败：{_text(resp)[:120]}")
 
 
+_LAST_LESSONS_ERROR = ""   # 最近一次 scoLeaves 失败原因（排查用）
+
+
 def welearn_get_lessons(session, cid, uid, unitidx, classid):
     """
     获取某单元下的小节列表（scoLeaves）。
     返回 [{"id":..., "location":..., "isvisible":..., "iscomplete":..., "learntime":...}, ...]
+
+    ★ v4.6.2：以前只捕 ValueError，其它异常（属性缺失、JSON 结构不对、网络异常）
+      会被外层 try 吞掉并当成"没读到"，于是自检拿不到列表页数据却仍报通过。
+      现在所有异常都收敛成 None，并保留最后一次失败原因便于排查。
     """
-    resp = session.get(AJAX_STUDYSTAT_URL,
-                       params={'action': 'scoLeaves', 'cid': cid, 'uid': uid,
-                               'unitidx': unitidx, 'classid': classid},
-                       headers=_build_headers(COURSE_INFO_URL + f"?cid={cid}", ajax=True),
-                       timeout=20)
-    body = _text(resp)
-    if "异常" in body or "出错了" in body:
-        return None
+    global _LAST_LESSONS_ERROR
     try:
-        return resp.json().get('info') or []
-    except ValueError:
+        resp = session.get(AJAX_STUDYSTAT_URL,
+                           params={'action': 'scoLeaves', 'cid': cid, 'uid': uid,
+                                   'unitidx': unitidx, 'classid': classid},
+                           headers=_build_headers(COURSE_INFO_URL + f"?cid={cid}", ajax=True),
+                           timeout=20)
+        body = _text(resp)
+        if "异常" in body or "出错了" in body:
+            _LAST_LESSONS_ERROR = f"平台返回错误页：{body[:120]}"
+            return None
+        data = json.loads(body)
+        info = data.get('info') if isinstance(data, dict) else None
+        if not isinstance(info, list):
+            _LAST_LESSONS_ERROR = f"info 不是列表：{str(data)[:120]}"
+            return None
+        _LAST_LESSONS_ERROR = ""
+        return info
+    except Exception as e:
+        _LAST_LESSONS_ERROR = f"{type(e).__name__}: {e}"
         return None
 
 
@@ -898,6 +926,15 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         remaining_to_cap = max(0, req["timelitsec"] - req["use_seconds"])
         if target > remaining_to_cap:
             target = remaining_to_cap
+    _capped_out = (req["timelitsec"] > 0 and req["use_seconds"] >= req["timelitsec"])
+    # ★ v4.6.4：重刷一个"学时已满"的节时，上面会把 target 压成 0 →
+    #   循环直接跳过、一次心跳都不发就提交，服务端极易判「学习数据不正确」。
+    #   这里给一个保底等待：确保 startsco→setscoinfo 之间至少有一小段真实墙钟。
+    #   实测 35 秒可通过（v3.3 记录），这里取 40 秒留余量。
+    MIN_DWELL_WHEN_CAPPED = 40
+    if _capped_out and target < MIN_DWELL_WHEN_CAPPED:
+        target = MIN_DWELL_WHEN_CAPPED
+        result["dwell_floor"] = True
     target = _clamp(target, 0, duration_cap if duration_cap else DURATION_CAP)
     result["target"] = target
 
@@ -910,6 +947,10 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     hb_count = 0
     hb_fail_streak = [0]      # 连续心跳失败计数（v4.6：失败不再静默）
     reached = timer_target > 0 and base_total >= timer_target
+    # v4.6.4：学满的节重刷时，不让 reached 提前把循环掐掉——要留出保底真实停留，
+    # 否则 startsco→setscoinfo 之间墙钟≈0，会被判「学习数据不正确」。
+    if _capped_out and target > 0:
+        reached = False
     if not reached:
         welearn_time_heartbeat(session, cid, uid, scoid, "0", str(base_total),
                                timelitsec=timer_target, endcaltime="false")
@@ -932,7 +973,10 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         time.sleep(step * random.uniform(0.92, 1.08))
         elapsed += step
         if timer_target and base_total + elapsed >= timer_target:
-            reached = True
+            # v4.6.4：已学满的节重刷时，不要把 reached 置真——
+            # 否则会立刻跳出循环，保底停留形同虚设。
+            if not _capped_out:
+                reached = True
         if elapsed >= next_hb or reached:
             hb_ok = welearn_time_heartbeat(session, cid, uid, scoid,
                                            str(int(elapsed)), str(base_total + int(elapsed)),
@@ -987,30 +1031,29 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     result["elapsed"] = int(elapsed)
     result["learned_total"] = learned_total
 
-    # ── 按官方 type 分派（sco_main.js）──
-    #   R.isScored          → "objective"     （et-item 上有 isscored）
-    #   0 === interactionIds.length → "no_interaction"  （没题，纯阅读/视频）
-    #   否则                 → "subjective"
+    # ── 按官方 type 名分派（判定依据见下方 v4.6.3 更正）──
+    #   有可计分元素 → "objective"（progress 与 scaled 由元素统计派生）
+    #   没有任何作答元素 → "no_interaction"（纯阅读/视频）
+    #   有元素但一个都不计分 → "subjective"（如录音、跟读）
     # 官方对这三类的完成语义不同：
     #   · no_interaction：**平台自己**在 3 秒后调 C(!0)，强制 progress=1 + completed
     #     （`"no_interaction"!==R.type||...||(j=setTimeout(function(){C(!0),n.commit()},3e3))`）
     #     所以这类课时报 completed 是平台的原生行为，不是我们编的。
     #   · et-checking 存在时 100ms 后同样 C(!0)。
-    #   · objective：progress 与 scaled 由元素统计派生。
+    # ── 按官方 type 分派 ──
+    # ★ v4.6.3 更正：以前用 `<et-item isscored>` 判 objective，但**真实课件里根本没有这个属性**
+    #   （实测 cid=2415 全 139 节，et-item 开标签一律是裸 <et-item>）。
+    #   官方 `b = isDefined(e.attr("isscored"))` 取到的是 false，于是真人在网页里做这些题时
+    #   也全部走 "subjective" 分支 —— 而 subjective 分支里 `scaled` **从不写入**。
+    #   证据：平台上真人早就完成的 40 节 crate 列是空的，另 32 节是 100（多为 Goal Checking）。
+    #   所以：
+    #     · 元素自身有 key/g → 元素 isScored=true（et-blank 的 `y.isScored = p.hasKey && !notscored`）
+    #     · 整节是否计分，看**元素层面**有没有可计分的，而不是看 et-item 属性
+    #     · 有可计分元素就按 objective 派生 scaled；没有就保持 0（不虚报）
     sco_info = result.get("sco_info") or {}
     has_elements = len(questions) > 0
     item_isscored = sco_info.get("item_isscored")
-    if item_isscored is None:
-        item_isscored = bool(result.get("isscored", True))
     has_checking = bool(sco_info.get("has_checking"))
-
-    if item_isscored:
-        sco_type = 'objective'
-    elif not has_elements:
-        sco_type = 'no_interaction'
-    else:
-        sco_type = 'subjective'
-    result["sco_type"] = sco_type
 
     if has_elements:
         interactions_json, interactions_info, istats = generate_interactions(questions, crate_int)
@@ -1019,6 +1062,16 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         istats = {"total": 0, "progress_total": 0, "scored": 0, "correct": 0,
                   "progress": "0", "completion": "not_attempted",
                   "scaled": "0", "raw": "0"}
+
+    # 整节计分与否：以"元素里有多少可计分"为准（对齐元素级 isScored）
+    has_scorable = istats["scored"] > 0
+    if has_elements and (item_isscored or has_scorable):
+        sco_type = 'objective'
+    elif not has_elements:
+        sco_type = 'no_interaction'
+    else:
+        sco_type = 'subjective'
+    result["sco_type"] = sco_type
 
     if sco_type == 'objective':
         cstatus_val = istats["completion"]
@@ -1030,7 +1083,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         progress_str = "1"
         scaled_val = "0"          # 无客观题 → 官方从不算 scaled（保持 0，不虚报）
     else:
-        # subjective（有元素但整节不计分）：如实反映"做完了但没分"
+        # subjective（有元素但一个都不计分，如纯阅读/录音跟读）：如实反映，scaled 保持 0
         cstatus_val = istats["completion"]
         progress_str = istats["progress"]
         scaled_val = "0"
@@ -1086,6 +1139,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                                "data": full_data, "isend": "false"},
                          headers=_build_headers(referer), timeout=20)
     result["way1"] = '"ret":0' in _text(resp1)
+    result["way1_raw"] = _text(resp1)[:200]
 
     time.sleep(_rand_delay(0.3, 0.5))
 
@@ -1100,7 +1154,52 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                                "endcaltime": "true" if reached_final else "false",
                                "nocache": random.random()},
                          headers=_build_headers(referer), timeout=20)
-    result["way2"] = '"ret":0' in _text(resp2)
+    _r2 = _text(resp2)
+    result["way2"] = '"ret":0' in _r2
+    result["way2_raw"] = _r2[:200]
+
+    # ── 3b. isAutoCommit 二段式（官方 EndSCO 的关键分支，我们以前完全没实现）──
+    # 官方 studycourse.html:1865：
+    #   if (reData.isAutoCommit == "true") { UpdateTotalTime_Client(seconds);
+    #                                        isEndCommit = true; API_1484_11.Commit(""); }
+    # 服务端回 isAutoCommit=true 表示它**没有**直接接受这次完成状态，
+    # 而是等客户端带 isend=true 再提交一次。我们以前永远只发 isend=false，
+    # 于是服务端停在「等下一次提交」——这正是"本地显示已完成、平台侧还是未完成"。
+    _auto = False
+    try:
+        _auto = str(_last_json(_r2).get("isAutoCommit", "")).lower() == "true"
+    except Exception:
+        pass
+    if _auto:
+        result["auto_commit"] = True
+        try:
+            _extra = int(_last_json(_r2).get("seconds") or 0)
+        except Exception:
+            _extra = 0
+        if _extra > 0:
+            learned_total += _extra
+        resp3 = session.post(AJAX_SCO_URL,
+                             data={"action": "setscoinfo", "cid": cid, "scoid": scoid,
+                                   "uid": uid, "tid": "-1",
+                                   "data": full_data, "isend": "true"},
+                             headers=_build_headers(referer), timeout=20)
+        _r3 = _text(resp3)
+        result["way3"] = '"ret":0' in _r3
+        result["way3_raw"] = _r3[:200]
+        # 带 isend=true 补交后，再落一次完成状态
+        resp4 = session.post(AJAX_SCO_URL,
+                             data={"action": "savescoinfo160928", "cid": cid, "scoid": scoid,
+                                   "uid": uid, "tid": "-1",
+                                   "progress": progress_pct,
+                                   "crate": scaled_val,
+                                   "status": "unknown", "cstatus": cstatus_val,
+                                   "trycount": "0",
+                                   "session_time": str(int(elapsed)),
+                                   "total_time": str(learned_total),
+                                   "endcaltime": "true" if reached_final else "false",
+                                   "nocache": random.random()},
+                             headers=_build_headers(referer), timeout=20)
+        result["way4"] = '"ret":0' in _text(resp4)
 
     # ── 4. 回读校验：平台是否真的把时长记上了（入账有几秒延迟，补一次）──
     result["verified"] = welearn_verify_learntime(session, cid, uid, classid, unitidx, scoid)
@@ -1110,14 +1209,15 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         if again is not None and again > (result["verified"] or 0):
             result["verified"] = again
 
-    # ── 5. 交账自检：平台存下来的账 vs 我们声称的账 ──
-    # ★ 这一步是 v4.6 新增的核心护栏。旧版从不回读 progress/interactions，
-    #   所以"交了空 interactions 却报 completed"这种矛盾，本地永远发现不了。
+    # ── 5. 交账自检：平台**列表页**上这一节到底勾上没有 ──
+    # ★ v4.6.2：旧版只读 cmi，与列表页不同源，导致「cmi 完成、列表未完成」也报 ✓。
+    #   现在把 classid/unitidx 传进去，直接读 scoLeaves 的 iscomplete。
     try:
         ok, detail = welearn_selfcheck(session, cid, uid, scoid,
                                        elements=istats["total"],
                                        expect_interactions=len(interactions_json),
-                                       sco_type=sco_type)
+                                       sco_type=sco_type,
+                                       classid=classid, unitidx=unitidx)
         result["selfcheck"] = ok
         result["selfcheck_detail"] = detail
     except Exception as e:
@@ -1311,20 +1411,76 @@ def welearn_read_cmi(session, cid, uid, scoid):
         return None
 
 
-def welearn_selfcheck(session, cid, uid, scoid, elements, expect_interactions,
-                      sco_type='objective'):
-    """交账自检：平台存下来的账，和我们声称的账，对不对得上。
+def welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid):
+    """从**课时列表**（scoLeaves）读这一节的真实状态——平台页面显示的就是它。
 
-    判据（对应 docs/ROOTCAUSE_rollback.md §2.1 那份"算不出来"的 cmi）：
-      ① progress==1 却 interactions==0 且**本该有作答**（objective）→ 矛盾
-         （no_interaction / et-checking 是平台自己强制 completed 的合法形态，不判矛盾）
-      ② objective 且 interactions 条数 < 解析到的元素数 → 有元素没收进去
-      ③ scaled 超出 0~100 → 不可能值
+    ★ v4.6.2：以前自检只读 getscoinfo_v7 的 cmi，那是 SCO 内部的数据模型，
+      和列表页的「已完成/未完成」不是同一个数据源。结果就是 cmi 说 completed、
+      列表还写着「未完成」——自检却报 ✓，用户看到的是"本地成功、平台没勾上"。
+      现在两个源都读，列表说了算。
+
+    返回 dict|None：{"done":bool,"iscomplete":str,"learntime":str,"completetime":str,
+                    "crate":str,"learncount":str}
+    """
+    try:
+        row = welearn_get_lessons(session, cid, uid, unitidx, classid)
+        if not row:
+            return None
+        for c in row:
+            if str(c.get("id")) == str(scoid):
+                return {
+                    "done": _lesson_done(c),
+                    "iscomplete": str(c.get("iscomplete", "") or ""),
+                    "learntime": str(c.get("learntime", "") or ""),
+                    "completetime": str(c.get("completetime", "") or ""),
+                    # ★ v4.6.4：把正确率与学习次数也读回来。上一轮只看了 iscomplete，
+                    #   所以"已完成但 crate=0"这种坏数据一直没被自检发现。
+                    "crate": str(c.get("crate", "") or ""),
+                    "learncount": str(c.get("learncount", "") or ""),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def welearn_selfcheck(session, cid, uid, scoid, elements, expect_interactions,
+                      sco_type='objective', classid=None, unitidx=0):
+    """交账自检：平台**列表页**上这一节到底有没有勾上。
+
+    ★ v4.6.2 重写判据。旧版只读 getscoinfo_v7 的 cmi，与列表页不同源，
+      导致「cmi 说完成、列表说未完成」时自检仍然报 ✓（假通过）。
+
+    现在的判据优先级：
+      ① **列表页的 iscomplete 必须变成「已完成」** —— 这是平台对用户显示的最终状态，
+         它没变绿就说明这节没真的落库，cmi 再漂亮也没用。
+      ② cmi 的 interactions 条数与解析到的元素数要一致（客观题）。
+      ③ scaled 必须在 0~100。
     返回 (ok:bool|None, detail:str)
     """
     cmi = welearn_read_cmi(session, cid, uid, scoid)
+    lst = None
+    if classid is not None:
+        lst = welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid)
+
+    # ① 列表页说了算
+    if lst is not None:
+        if not lst["done"]:
+            return False, (f"列表页仍是「{lst['iscomplete'] or '未完成'}」——这一节没有真正落库"
+                           f"（cmi 说 {cmi['completion'] if cmi else '?'}，"
+                           f"学时长 {lst['learntime'] or '0'}）")
+
+    # ② 正确率列（v4.6.4 新增）：有可计分元素，却留下 crate=0，是明显的坏数据
+    #    真人的 crate 是 80~100 或空；"0" 是旧版判型错时不写 scaled 造成的。
+    if lst is not None and sco_type == 'objective' and expect_interactions > 0:
+        _crate = str(lst.get("crate", "") or "").strip()
+        if _crate in ("0", "0.0"):
+            return False, ("平台侧正确率是 0（crate=0）—— 这一节虽然算完成了，"
+                           "但看起来像“全错/没作答”，是旧版本判型错误留下的痕迹，建议重刷")
+
     if cmi is None:
-        return None, "无法回读（会话或数据未就绪）"
+        return (True if (lst and lst["done"]) else None,
+                "cmi 无法回读，以列表页为准：" + (lst["iscomplete"] if lst else "?"))
+
     try:
         progress = float(cmi['progress'] or 0)
     except (TypeError, ValueError):
@@ -1334,10 +1490,11 @@ def welearn_selfcheck(session, cid, uid, scoid, elements, expect_interactions,
     except (TypeError, ValueError):
         scaled = 0
 
-    # ③ 先判不可能值（任何类型都不许越界）
+    # ③ 不可能值
     if scaled < 0 or scaled > 100:
         return False, f"正确率越界：scaled={cmi['scaled']}（官方值域 0~100）"
 
+    # ② 作答记录与元素数
     if sco_type == 'objective':
         if progress >= 0.999 and elements > 0 and cmi['interactions'] == 0:
             return False, (f"矛盾账：progress={cmi['progress']} 但 interactions=0"
@@ -1346,11 +1503,12 @@ def welearn_selfcheck(session, cid, uid, scoid, elements, expect_interactions,
             return False, (f"作答记录不全：平台存了 {cmi['interactions']} 条，"
                            f"本节元素 {elements} 个")
     else:
-        # no_interaction / subjective：平台侧本就没有作答记录，不能按 objective 判
         if cmi['interactions'] > elements:
             return False, (f"作答条数多于元素数：平台 {cmi['interactions']} 条，"
                            f"元素 {elements} 个")
-    return True, (f"{sco_type} · progress={cmi['progress']} "
+
+    _lst_txt = f"列表={lst['iscomplete']}" if lst else "列表未读到"
+    return True, (f"{sco_type} · {_lst_txt} · progress={cmi['progress']} "
                   f"interactions={cmi['interactions']} scaled={cmi['scaled']}")
 
 
@@ -1765,12 +1923,36 @@ def _default_selection(lessons):
     return {it["scoid"] for it in (lessons or []) if it.get("visible") and not it.get("done")}
 
 
-def _collect_lessons(app, only_unfinished, refresh=False):
+def _needs_repair(it):
+    """这一节是否属于"蹭进去的坏数据"，需要重刷。
+
+    ★ v4.6.4 新增。背景：v4.6.x 之前判型错，把有题小节标成 subjective，
+      `scaled` 从不提交，平台上留下 `crate=0` —— 看起来是"这题全错/没作答"。
+      真人做的节 crate 是 80~100，或空；`0` 这个值是程序造出来的。
+
+    判据（任一命中即需修复）：
+      · 已完成 且 crate 明确是 "0"（字符串或数字都算）
+      · 已完成 且 crate 为空、但该节本来有可计分元素（由调用方补充判断）
+    """
+    if not it.get("done"):
+        return False
+    raw = it.get("raw") or {}
+    c = str(raw.get("crate", "") or "").strip()
+    if c in ("0", "0.0"):
+        return True
+    return False
+
+
+def _collect_lessons(app, only_unfinished, refresh=False, include_done=False):
     """收集要处理的小节；返回 ([(unit_i, course), ...], error)
 
     v4.5：按「小节勾选」执行——只处理 app._selected_scids 里选中的小节。
     refresh=True 时先从服务端重拉一次小节状态（完成状态以最新为准），
     并给界面发 lessons_refreshed 让表格/汇总跟着更新。
+
+    v4.6.4：新增 include_done。以前 only_unfinished=True 会把所有已完成节直接丢掉，
+      于是"已完成但 crate=0"的坏数据在 GUI 里永远修不了（勾了也不进队列）。
+      include_done=True 时不再按 done 过滤——是否真的重刷由调用方与用户确认决定。
     """
     cid, uid, classid = app.selected_cid, app.uid, app.classid
     err = None
@@ -1801,7 +1983,7 @@ def _collect_lessons(app, only_unfinished, refresh=False):
                 continue
             if it.get("scoid") not in sel:
                 continue
-            if only_unfinished and it.get("done"):
+            if only_unfinished and it.get("done") and not include_done:
                 continue
             raw = it.get("raw") or {"id": it.get("scoid"), "location": it.get("location", "?")}
             out.append((int(it.get("unit_idx", 0)), raw))
@@ -1823,7 +2005,7 @@ def _collect_lessons(app, only_unfinished, refresh=False):
         for c in row:
             if not _lesson_visible(c):
                 continue
-            if only_unfinished and _lesson_done(c):
+            if only_unfinished and _lesson_done(c) and not include_done:
                 continue
             out.append((i, c))
     if failed_units:
@@ -1874,7 +2056,12 @@ def _curriculum_worker(app):
                                "way2_ok": 0, "way2_fail": 0, "stopped": True})
         return
 
-    all_lessons, err = _collect_lessons(app, only_unfinished=True, refresh=True)
+    # ★ v4.6.4：允许重刷已完成的小节（用于修 crate=0 的坏数据）。
+    # 以前 only_unfinished=True 会把已完成节直接丢掉，用户勾了也进不了队列，
+    # 于是"已完成但正确率是 0"的节永远修不了。
+    _allow_redo = bool(getattr(app, "allow_redo_done", True))
+    all_lessons, err = _collect_lessons(app, only_unfinished=True, refresh=True,
+                                        include_done=_allow_redo)
     total = len(all_lessons)
     app.message_queue.put({"type": "progress", "current": 0, "total": total})
 
@@ -1889,6 +2076,16 @@ def _curriculum_worker(app):
         app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
                                "way2_ok": 0, "way2_fail": 0, "stopped": False})
         return
+
+    # 统计其中有多少是"已完成后重刷"的，明确告知
+    _redo = [c for _i, c in all_lessons if _lesson_done(c)]
+    if _redo:
+        _bad = [c for c in _redo if str((c or {}).get("crate", "")).strip() in ("0", "0.0")]
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"♻ 本次含 {len(_redo)} 个「已完成」小节需要重刷"
+                    + (f"（其中 {len(_bad)} 个正确率是 0，是旧版本判型错误留下的）" if _bad else "")
+                    + "。重刷会重新提交作答记录与正确率。"})
 
     dur_label = f"{duration[0]}~{duration[1]}s（自动补齐不足部分）" if random_duration \
         else f"{duration}s（自动补齐不足部分）"
@@ -1975,6 +2172,11 @@ def _curriculum_worker(app):
                                    "base": r.get("base", 0),
                                    "capped": r.get("capped", False),
                                    "way1": r["way1"], "way2": r["way2"],
+                                   "auto_commit": bool(r.get("auto_commit")),
+                                   "selfcheck": r.get("selfcheck"),
+                                   "selfcheck_detail": r.get("selfcheck_detail", ""),
+                                   "sco_type": r.get("sco_type", ""),
+                                   "elements": r.get("elements", 0),
                                    "stopped": r["stopped"]})
             if r["stopped"]:
                 with stats_lock:
@@ -2011,32 +2213,35 @@ def _curriculum_worker(app):
             tag = "log_success" if (r["way1"] and r["way2"]) else "log_error"
             ok_txt = "答题记录✓" if r["way1"] else "答题记录✗"
             sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
+            if r.get("auto_commit"):
+                sv_txt += "（服务端要求补交✓）" if r.get("way3") else "（补交✗）"
             app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
 
             # ── v4.6：把「平台实际存了什么」摊开，而不是只报我们发了什么 ──
+            # ★ v4.6.2：上面那行只说明"请求发出去了"，不代表"平台认了"。
+            #   必须以自检（读列表页 iscomplete）为准，两者分开写，避免误读成已完成。
             sc = r.get("selfcheck")
             sc_detail = r.get("selfcheck_detail") or ""
             if sc is True:
                 selfcheck_fail[0] = 0
                 app.message_queue.put({
-                    "type": "log",
-                    "text": f'  {tag_pre}自检✓ 平台存的是：{sc_detail}'})
+                    "type": "log_success",
+                    "text": f'  {tag_pre}平台确认✓ {sc_detail}'})
             elif sc is False:
                 with stats_lock:
                     selfcheck_fail[0] += 1
                     fails = selfcheck_fail[0]
                 app.message_queue.put({
                     "type": "log_error",
-                    "text": f'  {tag_pre}自检✗ {sc_detail}'})
+                    "text": f'  {tag_pre}平台未确认✗ {sc_detail}'})
                 app.message_queue.put({
                     "type": "log_warning",
-                    "text": f'  {tag_pre}这节的账对不上：平台重算时会判异常。'
-                            f'（连续 {fails}/{SELFCHECK_FAIL_LIMIT} 次）'})
+                    "text": f'  {tag_pre}请求都发出去了，但这一节在平台列表里没变成「已完成」。'
+                            f'这不是显示问题——是它真的没落库。（连续 {fails}/{SELFCHECK_FAIL_LIMIT} 次）'})
                 if fails >= SELFCHECK_FAIL_LIMIT:
                     app.message_queue.put({
                         "type": "log_error",
-                        "text": f'🛑 连续 {fails} 节自检失败——说明课件解析层失效'
-                                f'（可能改版了），继续跑只会成批交矛盾的账。已自动停手。'})
+                        "text": f'🛑 连续 {fails} 节平台未确认。继续跑只会成批交无效记录，已自动停手。'})
                     app.stop_requested = True
                     return
             elif sc is None:
@@ -2496,6 +2701,9 @@ class WelearnApp:
         self.big_break_every = 12          # v4.4：每 N 节来一次长休息
         self.big_break_range = (1800, 3600)
         self.allow_offhours = False        # v4.6：默认不在 23:00–08:00 跑（深夜集中完成是明确异常特征）
+        # v4.6.4：允许对"已完成"的小节重刷。修 crate=0 的坏数据必须走这条路——
+        # 旧版把已完成节直接从队列丢掉，用户勾了也跑不到。默认开，但要用户显式勾选才会处理。
+        self.allow_redo_done = True
         self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；
                                          # v4.6：timelitsec 是**上限**不是门槛（studycourse.html:1737
                                          # 是"到了就停表"），所以这里按真实做题量级设，不再拉到 1800
@@ -2601,10 +2809,25 @@ class WelearnApp:
             w["bar"].set(pct / 100.0)
             w["pct"].configure(text=f"{pct}%")
             if st.get("done"):
-                w["dot"].configure(text_color=("#16a34a", "#4ade80"))
-                w["info"].configure(text="已完成")
-                if hasattr(w["bar"], "set_colors"):
-                    w["bar"].set_colors(("#39d0a6", "#33c7b8", "#2fb3c9"))
+                # ★ v4.6.2：这里以前不分青红皂白写"已完成"，哪怕自检失败、
+                #   哪怕 way1/way2 都失败，界面照样绿勾。这就是"刷了几遍显示已完成、
+                #   平台侧还是未完成"的直接来源。现在按自检结果如实显示。
+                _sc = st.get("selfcheck")
+                if _sc is False:
+                    w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
+                    w["info"].configure(text="平台未确认")
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#e2705c", "#d95b48", "#c94a3c"))
+                elif _sc is None:
+                    w["dot"].configure(text="?", text_color=("#d97706", "#fbbf24"))
+                    w["info"].configure(text="已提交·未核实")
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
+                else:
+                    w["dot"].configure(text_color=("#16a34a", "#4ade80"))
+                    w["info"].configure(text="已完成")
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#39d0a6", "#33c7b8", "#2fb3c9"))
                 continue
             idle = now - float(st.get("ts") or now)
             if hasattr(w["bar"], "set_colors"):
@@ -3900,7 +4123,7 @@ class WelearnApp:
         act = ctk.CTkFrame(win, fg_color="transparent")
         act.pack(fill="x", padx=16, pady=(2, 6))
         batch_btns = []
-        for text in ("全选", "全不选", "反选", "只选未完成"):
+        for text in ("全选", "全不选", "反选", "只选未完成", "只选需修复"):
             b = ctk.CTkButton(act, text=text, width=88, height=26, font=ctk.CTkFont(size=12),
                               fg_color=("#e2e8f0", "#1e2a44"), hover_color=("#cbd5e1", "#2a3a5c"),
                               text_color=("#1e293b", "#dbe6f5"))
@@ -4038,6 +4261,10 @@ class WelearnApp:
             elif kind == "undone":
                 st["pending"] = {it["scoid"] for it in (self._scope_lessons or [])
                                  if it.get("visible") and not it.get("done")}
+            elif kind == "repair":
+                # ★ v4.6.4：一键勾选「已完成但正确率为 0」的坏数据
+                st["pending"] = {it["scoid"] for it in (self._scope_lessons or [])
+                                 if it.get("visible") and _needs_repair(it)}
             _load_from_cache()
 
         def _on_click(event):
@@ -4093,7 +4320,7 @@ class WelearnApp:
         unit_filter.configure(command=lambda _c: _render())
         only_undone_cb = [w for w in bar.winfo_children() if isinstance(w, ctk.CTkCheckBox)][0]
         only_undone_cb.configure(command=_render)
-        for i, k in enumerate(("all", "none", "invert", "undone")):
+        for i, k in enumerate(("all", "none", "invert", "undone", "repair")):
             batch_btns[i].configure(command=lambda k=k: _batch(k))
         btn_reload.configure(command=_reload_from_server)
         btn_cancel.configure(command=_cancel)
@@ -4292,16 +4519,26 @@ class WelearnApp:
             planned = sum(1 for it in _lessons
                           if it["scoid"] in _sel and it.get("visible"))
         else:
+            # ★ v4.6.4：不再排除已完成——已完成但 crate=0 的坏数据要靠重刷来修。
+            # 只有"已完成且看起来正常"的节才在默认勾选之外（用户想刷也能手动勾）。
             planned = sum(1 for it in _lessons
-                          if it["scoid"] in _sel and it.get("visible") and not it.get("done"))
+                          if it["scoid"] in _sel and it.get("visible"))
         planned = min(planned, cap)
         if planned <= 0:
-            self._log("[!] 勾选的小节里没有要处理的（都已完成或未开放）：换个单元或重选", "log_warning")
+            self._log("[!] 勾选的小节里没有要处理的（都未开放？）：换个单元或重选", "log_warning")
             return
+        # 勾选里有多少是"已完成后重刷"，显式告知
+        _redo_n = sum(1 for it in _lessons
+                      if it["scoid"] in _sel and it.get("visible") and it.get("done"))
+        _redo_warn = ""
+        if _redo_n and mode != "timeonly":
+            _redo_warn = (f"\n⚠ 其中 {_redo_n} 个已经标记为「已完成」，本次会重刷它们"
+                          f"（用于修正确率为 0 的记录）。\n")
         est_h = avg_dur * planned / 3600.0 / lanes
         msg = (f"本次勾选 {len(_sel)} 个小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
-               f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n\n"
-               f"运行期间请保持窗口打开，可以最小化。\n"
+               f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n"
+               f"{_redo_warn}"
+               f"\n运行期间请保持窗口打开，可以最小化。\n"
                f"如果课时很多，建议分几天完成——一次性刷完更容易被平台隔天复核清掉。\n\n"
                f"现在开始吗？")
         if not messagebox.askyesno("确认开始", msg):
@@ -4579,12 +4816,28 @@ class WelearnApp:
             if st:
                 st["done"] = True
                 st["ts"] = time.time()
+                # ★ v4.6.2：把自检结果带进 lane 状态，_render_lanes 据此决定显示
+                #   绿勾 / "平台未确认" / "已提交·未核实"，不再一律写"已完成"。
+                st["selfcheck"] = msg.get("selfcheck")
+                st["selfcheck_detail"] = msg.get("selfcheck_detail", "")
                 w = self.lane_rows.get(lane)
                 if w:
-                    w["dot"].configure(text="●", text_color=("#16a34a", "#4ade80"))
-                    w["bar"].set(1.0)
-                    w["pct"].configure(text="100%")
-                    w["info"].configure(text=f"完成 计入{gain}s")
+                    _sc = msg.get("selfcheck")
+                    if _sc is False:
+                        w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
+                        w["bar"].set(1.0)
+                        w["pct"].configure(text="100%")
+                        w["info"].configure(text="平台未确认")
+                    elif _sc is None:
+                        w["dot"].configure(text="?", text_color=("#d97706", "#fbbf24"))
+                        w["bar"].set(1.0)
+                        w["pct"].configure(text="100%")
+                        w["info"].configure(text="已提交·未核实")
+                    else:
+                        w["dot"].configure(text="●", text_color=("#16a34a", "#4ade80"))
+                        w["bar"].set(1.0)
+                        w["pct"].configure(text="100%")
+                        w["info"].configure(text=f"完成 计入{gain}s")
             self._refresh_stat_line()
         elif t == "progress":
             current, total = msg["current"], msg["total"]
