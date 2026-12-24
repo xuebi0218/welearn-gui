@@ -2,6 +2,11 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.6.5: 修「日语课刷出正确率 0%」。实测 cid=2722《新时代大学日语4》：它用的是另一套课件
+      系统（pagecontrol + exam.js，全站无 et-* 标签），老解析器一个元素都取不到，
+      于是 interactions 为空却仍提交完成 → 平台记 crate=0。现在：① 地址解析兼容
+      main8.html?m-4-1-8 这种新格式；② 用「有没有 <et-item>」区分「真没题」和
+      「不是这套框架」；③ 后者直接拒刷并说明原因，不再产生 0 分记录。
 v4.6.4: 补上「已完成但正确率为 0」的补救入口。以前 only_unfinished 会把已完成节从队列里丢掉，
       用户勾了也跑不到，于是 crate=0 的坏数据永远修不了。现在：① 已完成节可重刷（勾选即生效，
       启动前明示）；② 新增「只选需修复」一键勾出 crate=0 的节；③ 自检把 crate 列纳入判据；
@@ -77,7 +82,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.6.4"
+APP_VERSION = "4.6.5"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -878,20 +883,39 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
               "reached": False, "elapsed": 0, "learned_total": 0, "capped": False,
               "base": 0}
 
-    # ── 0. 解析课件题目（失败不阻塞）──
+    # ── 0. 解析课件题目 ──
+    # ★ v4.6.5：解析失败**不能再静默继续**。
+    #   以前 catch 掉异常后 questions=[]，照样往下走，最后 interactions 为空却
+    #   提交 completed —— 平台侧就记成 crate=0（"全错/没作答"）。
+    #   日语课（大学日语 4，cid=2722）就是这么刷出 14 个 0 分的。
     questions = []
     sco_info = {'elements': [], 'item_isscored': None, 'has_checking': False}
+    parse_err = ""
     try:
         template_url, _err = welearn_get_sco_addr(session, cid, scoid)
-        if template_url:
+        if not template_url:
+            parse_err = f"拿不到课件地址（{_err or '未知'}）"
+        else:
             html = _fetch_sco_template(session, template_url)
-            if html:
+            if not html:
+                parse_err = "课件页面抓取失败"
+            else:
                 sco_info = parse_sco(html)
                 questions = sco_info['elements']
-    except Exception:
-        pass
+                # ★ v4.6.5：区分「真没题」和「不是这套框架」
+                #   et-* 框架的课件一定有 <et-item>（哪怕只是纯阅读）。
+                #   连 <et-item> 都没有 → 是另一套课件系统（如大学日语的 pagecontrol）。
+                #   这个判据很硬：实测 英语课 100% 有、日语课 100% 没有。
+                sco_info['is_et_framework'] = ('<et-item' in html)
+                if not sco_info['is_et_framework'] and not sco_info.get('has_checking'):
+                    parse_err = ("这节用的是另一套课件系统（pagecontrol / exam.js，"
+                                 "不是 et-* 框架），题库解析不了")
+                    result["unsupported_sco"] = True
+    except Exception as e:
+        parse_err = f"解析异常：{type(e).__name__}: {e}"
     result["sco_info"] = sco_info
     result["questions"] = len(questions)
+    result["parse_err"] = parse_err
 
     try:
         crate_int = _clamp(int(str(crate).strip()), 0, 100)
@@ -1054,6 +1078,20 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     has_elements = len(questions) > 0
     item_isscored = sco_info.get("item_isscored")
     has_checking = bool(sco_info.get("has_checking"))
+
+    # ★ v4.6.5：这一节是「该计分、但我们一道题都没解析出来」→ 绝不能提交。
+    #   以前这种情况会走 no_interaction 分支报 completed，平台侧记成 crate=0。
+    #   日语课 14 个 0 分就是这么来的。现在直接判失败，让用户知道这节刷不了。
+    if (not has_elements) and (not has_checking) and result.get("isscored") is not False \
+            and result.get("parse_err"):
+        result["unsupported_sco"] = True
+        result["way1"] = result["way2"] = False
+        result["selfcheck"] = False
+        result["selfcheck_detail"] = (
+            f"未提交：{result['parse_err']}。"
+            f"这节需要人工在网页上完成，硬刷只会得到 crate=0（反而更显眼）")
+        result["note"] = "unsupported"
+        return result
 
     if has_elements:
         interactions_json, interactions_info, istats = generate_interactions(questions, crate_int)
@@ -1544,9 +1582,24 @@ def _js_escape(s):
 
 
 def welearn_get_sco_addr(session, cid, scoid):
-    """
-    获取 SCO 内容的模板 URL。
+    """获取 SCO 内容的模板 URL。
     返回 (template_url: str|None, error: str|None)
+
+    ★ v4.6.5：平台上有**两套完全不同的课件系统**，以前只支持第一套。
+
+    A. SCORM/et-* 课件（英语课等）
+       addr = //centercourseware.sflep.com/xxx/index.html#/2/4-3
+       → 实际题目在 {base}/data/{unit}/{file}.html，用 <et-item>/<et-blank> 等自定义标签
+
+    B. 新版「pagecontrol」课件（大学日语等，实测 cid=2722）
+       addr = //centercourseware.sflep.com/xinshidaidaxueriyu4/unit_01/main8.html?m-4-1-8
+       → 本题就是 addr 本身指向的那个 html（题目由 pagecontrol/exam.js 在父框架里渲染）
+       → **没有 et-* 标签**，解析器必然拿到 0 个元素
+
+    以前遇到 B 会因为匹配不到 `#/数字/` 而直接返回 None，
+    于是"没解析到题目 → interactions 空 → 但仍提交完成" →
+    平台上就是 crate=0。现在 B 至少能把页面本身取回来，
+    再由 parse_sco 判定"不是 et 课件"，让上层如实报错而不是硬刷。
     """
     try:
         ref = f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={cid}&sco={scoid}"
@@ -1558,18 +1611,22 @@ def welearn_get_sco_addr(session, cid, scoid):
             return None, f"scoAddr 返回异常: {resp.text[:200]}"
 
         addr_full = data['addr']
-        sco_url = 'https:' + addr_full.split('|')[0]
+        raw_path = addr_full.split('|')[0]
+        sco_url = 'https:' + raw_path if raw_path.startswith('//') else raw_path
 
-        # 从 hash 路由解析 unit/file: #/2/4-3 → unit=2, file=4-3
+        # A. SCORM：hash 路由 #/2/4-3 → data/2/4-3.html
         match = re.search(r'#/(\d+)/([\d\-]+)', sco_url)
-        if not match:
-            return None, f"无法解析 SCO URL: {sco_url}"
+        if match:
+            unit = int(match.group(1))
+            file = match.group(2)
+            base_path = sco_url.split('#')[0].rsplit('/', 1)[0]
+            return f"{base_path}/data/{unit}/{file}.html", None
 
-        unit = int(match.group(1))
-        file = match.group(2)
-        base_path = sco_url.split('#')[0].rsplit('/', 1)[0]
-        template_url = f"{base_path}/data/{unit}/{file}.html"
-        return template_url, None
+        # B. pagecontrol 课件：addr 本身就是一个 html（带 query）
+        if re.search(r'\.html(\?|$)', sco_url):
+            return sco_url, None
+
+        return None, f"无法解析 SCO URL: {sco_url}"
     except Exception as e:
         return None, str(e)
 
@@ -2041,7 +2098,8 @@ def _curriculum_worker(app):
     max_threads = _clamp(int(getattr(app, 'curriculum_max_threads', 4) or 4), 1, 8)
 
     stats_lock = threading.Lock()
-    counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0}
+    counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0,
+                "unsupported": 0}
 
     # v4.6：时段窗口。夜里连轴跑是"突击学习/深夜集中完成"的典型形态
     # （客户两次被判定异常都在 02:00–03:00 之间），默认不在窗外开工。
@@ -2165,6 +2223,30 @@ def _curriculum_worker(app):
                                           lesson_cap=(45 if lesson_only
                                                       else int(getattr(app, "lesson_cap", 0) or 0)),
                                           progress_cb=_cb)
+
+            # ★ v4.6.5：不支持的课件类型，单独报，别让它混进"自检失败"里
+            if r.get("note") == "unsupported":
+                with stats_lock:
+                    counters["way1_fail"] += 1
+                    counters["way2_fail"] += 1
+                    counters["unsupported"] = counters.get("unsupported", 0) + 1
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'  ⏭ {loc} 跳过：{r.get("parse_err") or "课件类型不支持"}'})
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'     这节没提交，平台不会出现 0 分记录。'
+                            f'要拿这节的完成度只能人工在网页上做。'})
+                app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
+                                       "elapsed": 0, "target": 0, "verified": None,
+                                       "base": 0, "capped": False,
+                                       "way1": False, "way2": False,
+                                       "auto_commit": False, "selfcheck": False,
+                                       "selfcheck_detail": r.get("selfcheck_detail", ""),
+                                       "sco_type": "", "elements": 0,
+                                       "stopped": False, "unsupported": True})
+                return
+
             app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
                                    "elapsed": r.get("elapsed", 0),
                                    "target": r.get("target", 0),
@@ -2332,6 +2414,18 @@ def _curriculum_worker(app):
                                "text": f'⚠️ 已停止 | 完成 {processed[0]}/{total}'})
     app.message_queue.put({"type": "log",
                            "text": f'✅ 进度 {processed[0]}/{total}｜剩余 {total - processed[0]} 个'})
+
+    # ★ v4.6.5：跳过的小节单独报——这类课件（如大学日语）我们做不了，
+    #   硬刷只会得到 crate=0。明确告诉用户，比让它混在"失败"里更有用。
+    _skip = counters.get("unsupported", 0)
+    if _skip:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f'⏭ 有 {_skip} 节因课件类型不支持被跳过（不是失败，也没有提交）。'})
+        app.message_queue.put({
+            "type": "log",
+            "text": f'   这些节（常见于《大学日语》等 pagecontrol 课件）需要人工在网页上完成。'
+                    f'以前的版本会硬刷成 crate=0，反而更显眼。'})
 
     # v4.4：学时账目小结——被打回绝大多数是「学时对不上」，这里直接把账摊开
     if gap_stat["lessons"]:
