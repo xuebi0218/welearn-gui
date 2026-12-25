@@ -2,6 +2,10 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.7.0: 日语课并入 GUI。新增第 4 个任务模式「日语课」（pagecontrol 课件），
+      引擎在 src/jp_engine.py，与英语课的 et-* 解析完全隔离。
+      纯 HTTP 拿答案（不用 Playwright），默认自动挑出「已完成但 crate=0」的节重刷。
+      实测：cid=2722 的 14 节 crate 0→100，全部成功。
 v4.6.5: 修「日语课刷出正确率 0%」。实测 cid=2722《新时代大学日语4》：它用的是另一套课件
       系统（pagecontrol + exam.js，全站无 et-* 标签），老解析器一个元素都取不到，
       于是 interactions 为空却仍提交完成 → 平台记 crate=0。现在：① 地址解析兼容
@@ -82,7 +86,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.6.5"
+APP_VERSION = "4.7.0"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -2456,6 +2460,193 @@ def _curriculum_worker(app):
 
 
 
+def thread_jp_execute(app):
+    """后台线程：日语课（pagecontrol 课件）修复 / 刷课。
+
+    只处理 isvisible=true 的小节：
+      · 默认模式：只挑「已完成但 crate=0」的（旧版判型错误留下的坏数据）
+      · 勾了未完成的节也会处理
+    """
+    try:
+        _jp_worker(app)
+    except Exception as e:
+        app.message_queue.put({"type": "log_error", "text": f"✗ 日语课任务异常：{e}"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": app.stop_requested})
+    finally:
+        app.message_queue.put({"type": "task_finished"})
+
+
+def _jp_worker(app):
+    """日语课主流程。"""
+    import jp_engine as JP
+
+    # 把主程序已验证的 Session/headers/文本解码注入引擎，避免重复实现
+    JP.set_context(headers=_build_headers, text=_text,
+                   sco_url=AJAX_SCO_URL, stat_url=AJAX_STUDYSTAT_URL,
+                   course_info_url=COURSE_INFO_URL)
+
+    cid, uid, classid = app.selected_cid, app.uid, app.classid
+    if not all((cid, uid, classid)):
+        app.message_queue.put({"type": "log_error", "text": "✗ 请先登录并选择课程"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
+        return
+
+    _ok_win, _win_msg = in_active_window()
+    if not _ok_win and not getattr(app, "allow_offhours", False):
+        app.message_queue.put({"type": "log_warning",
+                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
+        return
+
+    # 拉全课小节
+    app.message_queue.put({"type": "log", "text": "正在读取日语课小节…"})
+    lessons = []
+    units = list(getattr(app, "units", None) or [])
+    if not units:
+        try:
+            units = welearn_get_units(app.session, cid, uid)
+        except Exception as e:
+            app.message_queue.put({"type": "log_error", "text": f"✗ 读单元失败：{e}"})
+    for u in range(len(units) or 20):
+        if app.stop_requested:
+            break
+        row = welearn_get_lessons(app.session, cid, uid, u, classid)
+        if not row:
+            continue
+        for c in row:
+            c["_unit"] = u
+            lessons.append(c)
+
+    if not lessons:
+        app.message_queue.put({"type": "log_error",
+                               "text": "✗ 没读到小节：会话可能已过期，请重新登录"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
+        return
+
+    sel = getattr(app, "_selected_scids", None)
+    todo = []
+    for l in lessons:
+        sid = str(l.get("id"))
+        is_done = str(l.get("iscomplete")) == "已完成"
+        is_zero = JP.needs_repair(l)
+        # 未勾选状态：只自动挑 crate=0 的；勾过就按勾选来
+        if sel is not None:
+            if sid not in sel:
+                continue
+        else:
+            if not is_zero:
+                continue
+        okv, _why = JP.check_visible(l)
+        todo.append((l, okv, is_zero, is_done))
+
+    n_vis = sum(1 for x in todo if x[1])
+    n_zero = sum(1 for x in todo if x[2])
+    app.message_queue.put({
+        "type": "log_warning",
+        "text": f"📘 日语课：共 {len(lessons)} 节，本次待处理 {n_vis} 节"
+                f"（其中 {n_zero} 节是正确率 0 的修复）"})
+    if not todo:
+        app.message_queue.put({"type": "log",
+                               "text": "没有需要处理的节（没有 crate=0 的，也没勾选其它）"})
+        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
+                               "way2_ok": 0, "way2_fail": 0, "stopped": False})
+        return
+
+    app.message_queue.put({"type": "progress", "current": 0, "total": len(todo)})
+    learn_sec = int(getattr(app, "jp_learn_sec", 40) or 40)
+    crate = int(getattr(app, "curriculum_rate", 100) if not isinstance(
+        getattr(app, "curriculum_rate", 100), list) else 100)
+    crate = _clamp(crate, 0, 100)
+
+    ok_n = fail_n = skip_n = 0
+    for i, (l, vis_ok, is_zero, is_done) in enumerate(todo, 1):
+        if app.stop_requested:
+            break
+        sid, unit = str(l.get("id")), int(l.get("_unit", 0))
+        name = str(l.get("name", "?"))
+        app.message_queue.put({"type": "lesson_progress", "lane": 0,
+                               "loc": f"U{unit} {name}", "elapsed": 0,
+                               "target": learn_sec, "timelitsec": 0})
+        if not vis_ok:
+            app.message_queue.put({
+                "type": "log_warning",
+                "text": f"⏭ U{unit} {name} 跳过：未开放（平台会拒绝写入）"})
+            skip_n += 1
+            app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
+            continue
+
+        app.message_queue.put({"type": "log",
+                               "text": f"[{i}/{len(todo)}] U{unit} {name}"
+                                       f"{'（修 0 分）' if is_zero else ''}"})
+        ref = (f"https://welearn.sflep.com/Student/StudyCourse.aspx"
+               f"?cid={cid}&classid={classid}&sco={sid}")
+        try:
+            r = app.session.post(AJAX_SCO_URL,
+                                 data={"action": "startsco160928", "cid": cid,
+                                       "scoid": sid, "uid": uid,
+                                       "classid": classid, "tid": -1},
+                                 headers=_build_headers(ref), timeout=30)
+            body = _text(r)
+            js = _last_json(body)
+            if js.get("ret") != 0:
+                app.message_queue.put({
+                    "type": "log_error",
+                    "text": f"  ✗ startsco 被拒：{body[:100]}"})
+                fail_n += 1
+                app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
+                continue
+        except Exception as e:
+            app.message_queue.put({"type": "log_error", "text": f"  ✗ startsco 异常：{e}"})
+            fail_n += 1
+            app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
+            continue
+
+        def _cb(info, _u=unit, _n=name):
+            app.message_queue.put({"type": "lesson_progress", "lane": 0,
+                                   "loc": f"U{_u} {_n}",
+                                   "elapsed": info.get("elapsed", 0),
+                                   "target": info.get("target", 0), "timelitsec": 0})
+
+        res = JP.submit_one(app.session, cid, uid, classid, sid, crate=crate,
+                            learn_sec=learn_sec,
+                            use_seconds=int(js.get("useSeconds") or 0),
+                            timelitsec=int(js.get("timelitsec") or 0),
+                            stop_check=lambda: app.stop_requested,
+                            progress_cb=_cb)
+        if not res["ok"]:
+            app.message_queue.put({
+                "type": "log_error",
+                "text": f"  ✗ {res['reason']}"})
+            fail_n += 1
+        else:
+            time.sleep(random.uniform(2.0, 3.0))
+            st = JP.read_state(app.session, cid, uid, classid, unit, sid) or {}
+            after = str(st.get("crate"))
+            app.message_queue.put({
+                "type": "log_success",
+                "text": f"  ✓ 题 {res['questions']}/{res['submitted']} · "
+                        f"crate {l.get('crate')} → {after} · {st.get('iscomplete')}"})
+            if after not in ("0", "0.0"):
+                ok_n += 1
+            else:
+                fail_n += 1
+        app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
+        time.sleep(random.uniform(1.5, 3.0))
+
+    app.message_queue.put({"type": "log", "text": "─" * 55})
+    app.message_queue.put({
+        "type": "log_success" if fail_n == 0 else "log_warning",
+        "text": f"📘 日语课完成：成功 {ok_n} · 失败 {fail_n} · 跳过 {skip_n}"})
+    app.message_queue.put({"type": "curriculum_complete",
+                           "way1_ok": ok_n, "way1_fail": fail_n,
+                           "way2_ok": ok_n, "way2_fail": fail_n,
+                           "stopped": app.stop_requested})
+
+
 def thread_time_execute(app):
     """后台线程：刷时长（v3.6：心跳 20~32s、并发上限、结束校验）"""
     try:
@@ -2798,6 +2989,9 @@ class WelearnApp:
         # v4.6.4：允许对"已完成"的小节重刷。修 crate=0 的坏数据必须走这条路——
         # 旧版把已完成节直接从队列丢掉，用户勾了也跑不到。默认开，但要用户显式勾选才会处理。
         self.allow_redo_done = True
+        # v4.6.6：日语课（pagecontrol 课件）每题停留秒数。
+        # 日语课的 timelitsec 同样是"上限"，40 秒足够建立会话并被平台接受。
+        self.jp_learn_sec = 40
         self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；
                                          # v4.6：timelitsec 是**上限**不是门槛（studycourse.html:1737
                                          # 是"到了就停表"），所以这里按真实做题量级设，不再拉到 1800
@@ -3271,6 +3465,9 @@ class WelearnApp:
         ctk.CTkRadioButton(mode_row, text="仅刷时长 · 不动题目，只补学习时长",
                            variable=self.task_mode_var, value="timeonly",
                            command=self._on_task_mode_change).pack(anchor="w", pady=2)
+        ctk.CTkRadioButton(mode_row, text="日语课 · pagecontrol 课件（自动识别并修复 0 分记录）",
+                           variable=self.task_mode_var, value="japanese",
+                           command=self._on_task_mode_change).pack(anchor="w", pady=2)
 
         # 一句话说明当前模式会做什么（跟着单选项变）
         self.mode_hint = ctk.CTkLabel(
@@ -3636,6 +3833,10 @@ class WelearnApp:
             "lessononly": "30~45 秒一节，只把「未完成」变「已完成」。"
                           "⚠ 学时几乎不涨，账面上看就是「秒完」，最容易被看出来；赶时间才用。",
             "timeonly": "已经做完题、只差学时的时候用。不碰题目，只累计学习时间。",
+            "japanese": "日语课（pagecontrol 课件）。平台有两套课件系统，"
+                        "英语课的 et-* 解析器对日语课无效——这里走专门的解析："
+                        "答案直接读课件的 data-solution，纯 HTTP，不用浏览器。"
+                        "默认只处理「已完成但正确率为 0」的节，把它们重刷成正常分数。",
         }
         try:
             self.mode_hint.configure(text=tips.get(mode, ""))
@@ -3688,7 +3889,8 @@ class WelearnApp:
         """切换任务模式时显示/隐藏正确率面板"""
         mode = self.task_mode_var.get()
         self._update_mode_hint()
-        if mode in ("curriculum", "lessononly"):
+        # 日语课也需要正确率（用来定提交的 crate），所以和刷课一样显示
+        if mode in ("curriculum", "lessononly", "japanese"):
             target = getattr(self, "shared_panel", None)
             if target is not None:
                 self.rate_panel.pack(fill="x", padx=15, pady=(6, 0), before=target)
@@ -4628,6 +4830,18 @@ class WelearnApp:
         if _redo_n and mode != "timeonly":
             _redo_warn = (f"\n⚠ 其中 {_redo_n} 个已经标记为「已完成」，本次会重刷它们"
                           f"（用于修正确率为 0 的记录）。\n")
+        if mode == "japanese":
+            _jp_zero = 0
+            for it in _lessons:
+                if it["scoid"] not in _sel or not it.get("visible"):
+                    continue
+                raw = it.get("raw") or {}
+                if str(raw.get("iscomplete", "")).strip() == "已完成" and \
+                        str(raw.get("crate", "")).strip() in ("0", "0.0"):
+                    _jp_zero += 1
+            _redo_warn += ("\n📘 日语课模式：走 pagecontrol 专用解析（不是 et-*），单线程串行。\n")
+            if _jp_zero:
+                _redo_warn += f"   其中 {_jp_zero} 节的正确率是 0，会被修成正常分数。\n"
         est_h = avg_dur * planned / 3600.0 / lanes
         msg = (f"本次勾选 {len(_sel)} 个小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
                f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n"
@@ -4678,7 +4892,20 @@ class WelearnApp:
             self._render_lanes()
         self.task_stats_label.configure(text="")
 
-        if mode in ("curriculum", "lessononly"):
+        if mode == "japanese":
+            # ── 日语课（pagecontrol 课件）──
+            # 平台有两套课件系统：英语课是 et-* 框架，日语课是 pagecontrol。
+            # 这里走专门引擎（jp_engine.py），只处理已开放的小节，
+            # 默认挑出「已完成但正确率为 0」的坏数据来修。
+            dur = self.time_duration
+            dur_str = f"{dur}s" if isinstance(dur, int) else f"{dur[0]}~{dur[1]}s"
+            self._log(f"📘 日语课 | 每题在线 {dur_str} | 单线程（该课程要求串行）",
+                      "log_warning")
+            self._log("   平台两套课件互不兼容：英语课用 et-* 解析、日语课用 pagecontrol。"
+                      "本模式只处理日语课。", "log_warning")
+            self._set_running(True, "日语课处理中...")
+            threading.Thread(target=thread_jp_execute, args=(self,), daemon=True).start()
+        elif mode in ("curriculum", "lessononly"):
             dur = self.curriculum_duration
             dur_str = f"{dur}s" if isinstance(dur, int) else f"{dur[0]}~{dur[1]}s"
             rate = self.curriculum_rate
