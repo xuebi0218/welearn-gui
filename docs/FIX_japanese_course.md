@@ -217,3 +217,66 @@ except Exception:
 | 是否 et 框架 | `'<et-item' in html` | 无 → 不支持，别硬刷 |
 | 元素数 | `len(elements)` | 0 且 et 框架 → 真纯阅读 |
 | `isscored` | `startsco.configs.isscored` | true 却 0 元素 → 一定有鬼 |
+
+
+---
+
+## 十、v4.7.0：日语课并入 GUI
+
+专项项目（Welearn-JP）验证通过后，已并入主项目，作为**第 4 个任务模式**。
+
+### 结构
+
+| 文件 | 作用 |
+|---|---|
+| `src/jp_engine.py` | 日语课引擎：解析、isvisible 校验、提交、回读 |
+| `src/welearn_gui.py` | 新增 `japanese` 模式 + `thread_jp_execute` / `_jp_worker` |
+| `tools/selftest_jp.py` | 59 项自检（含 GUI 集成与主流程回归） |
+
+### 设计要点
+
+**1. 依赖注入，不改主文件结构**
+
+`jp_engine` 不 import `welearn_gui`（否则循环依赖），而是：
+
+```python
+JP.set_context(headers=_build_headers, text=_text,
+               sco_url=AJAX_SCO_URL, stat_url=AJAX_STUDYSTAT_URL,
+               course_info_url=COURSE_INFO_URL)
+```
+
+好处：引擎可独立测试（selftest 不联网也能跑），主文件不需要改成包结构。
+
+**2. 两套解析完全隔离**
+
+英语课走 `parse_sco()`（et-* 标签），日语课走 `jp_engine.parse_questions()`
+（data-controltype）。互不干扰，不会因为改一套弄坏另一套。
+
+**3. 默认只修坏数据**
+
+进入日语模式后，不勾选任何节 → 自动挑「已完成 + crate=0」的；
+勾了就按勾选处理。避免误刷正常记录。
+
+### 实测（2026-12-25）
+
+```
+cid=2722 全 198 节
+crate=0 的 14 节 → 逐节重刷 → 全部变 100
+成功 12 · 失败 0 · 跳过 0（前 2 节在验证阶段已修）
+```
+
+GUI 内引擎回归（U0 练习2）：
+
+```
+startsco ret=0  useSeconds=1734
+墙钟 37s  ok=True  题 6/6
+raw1: {"ret":0,"info":"true","lasttime":"2026/12/25 12:40:24"}
+回读: crate=100  iscomplete=已完成  学时 1701→1734（真实累加）
+```
+
+### 自检
+
+- `tools/selftest_v46.py`：74 项（英语课）
+- `tools/audit_v464.py`：44 项（英语课审计）
+- `tools/selftest_jp.py`：59 项（日语课 + 合并回归）
+- 打包：`WelearnGUI-v4.7.0.exe` 31.76MB，`jp_engine` 已在 PYZ toc 中
