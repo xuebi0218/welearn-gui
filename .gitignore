@@ -59,3 +59,9 @@ tools/cookie.txt
 测试账号/
 账号密码.txt
 *.credentials
+
+# 取证临时文件（含平台页面快照 / uid / 真实姓名，不入库）
+docs/recon/_hunt_*
+docs/recon/_*.json
+docs/recon/_*.html
+_hunt_*.txt

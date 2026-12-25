@@ -327,20 +327,57 @@ def submit_one(session, cid, uid, classid, scoid, crate=100, learn_sec=40,
     inter, info = build_interactions(qs, crate)
     res["submitted"] = len(inter)
     total = use_seconds + int(elapsed)
+    # S3 附带：把本次实际停留秒数交出去，主程序的 lane_done 就不用瞎猜
+    # （以前 res 里没有 elapsed，worker 只能拿 jp_learn_sec 硬顶，结果卡显示的
+    #  「计入 Ns」永远是目标值而不是真实值）。
+    res["elapsed"] = int(elapsed)
+
+    # ★ v4.6.6（改动 2）：下面这些字段以前是硬编码的，与官方公式冲突。
+    #   依据 docs/AUDIT_crate_result.md Q6（:431-501）：
+    #     · :336 旧写 `"scaled": str(crate), "raw": str(crate)` —— 传 crate=88 但本节
+    #       只有 5 道题时，官方 T() 只可能算出 0/20/40/60/80/100，88 在 5 题分母下
+    #       数学上算不出来；平台任何一次重算都会发现不等。
+    #     · :332 `"completion_status": "completed"`、:335 `"progress_measure": "1"`
+    #       硬编码，不看实际完成元素数。
+    #   官方公式（sco_main.js 的 T()/C(e)，逐字见 AUDIT :306-321、:52-62）：
+    #     scaled            = round(得分 / 权重和 * 100)，e>0 才算，否则 "0"
+    #     progress_measure  = 已完成元素数 / 元素总数，整数不带小数位
+    #     completion_status = c==1 ? "completed" : (c>0 ? "incomplete" : "not_attempted")
+    #   注意 weighting 恒为 "1"（见 build_interactions :256），所以权重和 = inter 条数。
+    #   ★ classify 守卫（:296-299）保持不动：纯阅读节仍然拒刷，不走这条路径。
+    _weight = len(inter)                      # weighting 恒为 "1"，权重和即条数
+    _correct = sum(1 for it in inter if it["result"] == "correct")
+    _scaled = str(int(round(_correct / _weight * 100))) if _weight > 0 else ""
+    # progress：已完成元素数 / 元素总数（qs 是本节解析到的全部元素）
+    _total_elems = max(1, len(qs))
+    _done_elems = sum(1 for q in qs if q.get("doable") and q.get("answer"))
+    _ratio = _done_elems / float(_total_elems)
+    if _ratio >= 0.999:
+        _progress, _cstatus = "1", "completed"
+    elif _ratio > 0:
+        _progress = str(int(_ratio)) if float(_ratio).is_integer() else f"{_ratio:.2f}"
+        _cstatus = "incomplete"
+    else:
+        _progress, _cstatus = "0", "not_attempted"
+
     data = {
         "cmi": {
-            "completion_status": "completed",
+            "completion_status": _cstatus,          # 派生，不再硬编码 "completed"
             "interactions": inter,
             "launch_data": "", "location": "", "exit": "",
-            "progress_measure": "1",
-            "score": {"scaled": str(crate), "raw": str(crate), "min": "0", "max": "100"},
+            "progress_measure": _progress,          # 派生，不再硬编码 "1"
+            "score": {"scaled": _scaled, "raw": _scaled},
             "session_time": str(int(elapsed)),
             "success_status": "unknown",
             "total_time": str(total),
             "mode": "normal",
         },
         "adl": {"data": []},
-        "cci": {"data": [], "service": {}, "retry_count": "0"},
+        # 改动 4：补 cci.submit_time。官方 C(e) 里 `var t = Date.now().toString()`
+        # 然后 n.set("cci.submit_time", t)（AUDIT :59）—— 是毫秒 epoch 字符串，
+        # 以前 jp_engine 里根本没有这个键。
+        "cci": {"data": [], "service": {}, "retry_count": "0",
+                "submit_time": str(int(time.time() * 1000))},
     }
     full = json.dumps(data, ensure_ascii=False)
     if info:
@@ -356,9 +393,17 @@ def submit_one(session, cid, uid, classid, scoid, crate=100, learn_sec=40,
         time.sleep(random.uniform(0.6, 1.2))
         r2 = session.post(_ctx["sco_url"],
                           data={"action": "savescoinfo160928", "cid": cid, "scoid": scoid,
-                                "uid": uid, "tid": "-1", "progress": "100",
-                                "crate": str(crate), "status": "unknown",
-                                "cstatus": "completed", "trycount": "0",
+                                "uid": uid, "tid": "-1",
+                                # 改动 2 收尾：v4.6.6 前这三处写死 progress="100" /
+                                # crate=str(crate) / cstatus="completed"，与上面派生的
+                                # progress_measure 脱节。现在统一用派生值 ——
+                                # 官方 EndSCO 的 progress 参数就是 progress_measure*100
+                                # （studycourse.html:903-926 取 GetValue 后拼进 URL），
+                                # cstatus 取 cmi.completion_status，crate 取 cmi.score.scaled。
+                                "progress": str(int(round(float(_progress) * 100)))
+                                if _progress not in ("", None) else "0",
+                                "crate": _scaled, "status": "unknown",
+                                "cstatus": _cstatus, "trycount": "0",
                                 "session_time": str(int(elapsed)), "total_time": str(total),
                                 "endcaltime": "true", "nocache": random.random()},
                           headers=_ctx["headers"](ref), timeout=30)

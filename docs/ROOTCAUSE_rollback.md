@@ -1,5 +1,30 @@
 # 「学习记录被回退」的底层原理（实证，非推测）
 
+> ## ⚠️ 2026-12-25 重大更正：本文 §0 的核心推断被实测反驳
+>
+> 本文 §0 主张「`progress=1` + `scaled=900` + `interactions=[]` 三者按官方公式无解，
+> 任何一次重算都会判异常」。**这条推断在 2026-12-25 被真实数据反驳**：
+>
+> cid=2482 现存 **8 节 `interactions=0` 但 `scaled=80~91`**、
+> `completion=completed`、`progress=1`，`completetime` 是 12-21~12-22，
+> **12-25 复核仍在，跨 4 个日切点没有被清**。
+> 本次还现场抽查确认：`Warm-up > A` 就是 `scaled='87'` + `interactions=0`，一直保留着。
+>
+> 并且 `sco_main.js` / `lms.js` / `studycourse.html` 里
+> **`interactions.length` 与 `scaled` 的对账代码为 0 行**。
+>
+> **结论：平台侧没有这条一致性校验（至少 4 天内没触发）。**
+> §0 保留为【推】，但**不能作为「必须让 interactions 与 scaled 一致」的依据**。
+> v4.5 据此把单节拉到 1800 秒（产量砍 2/3）——**那次改动的收益是负的**。
+>
+> 真正能证实的是：**提交过快（`startsco→setscoinfo` 间隔太短）会导致整个
+> SCORM 包不落库但 `savescoinfo` 仍成功**（`PROTOCOL_FORENSICS §4.3`），
+> 这才是 `crate=0` 的更可能成因。
+
+---
+
+
+
 > 版本：2026-12-21 · 对应 v4.6
 > 证据分级：**【实】**= 本地有原始文件/实测数据可直接复核；**【推】**= 由【实】反推且能自洽解释现象；**【未证】**= 明确没拿到证据，不许当结论用。
 > 一手材料：`tools/studycourse.html`（官方宿主页 276KB）、`tools/lms.js`（官方 LMS 实现 62KB）、`../sco_main.js`（官方课件引擎 377KB）、`docs/recon/score_*.json`（真实账号 199 行课时快照）、`docs/recon/scorebackup_*.json`（平台为 10 节回吐的 cmi 原文）。
