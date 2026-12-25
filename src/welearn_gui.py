@@ -2,6 +2,21 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.7.2: 修「课件 404 导致整课刷不了」。实测 cid=2482《实用综合教程(第三版)1》：
+      scoAddr 的 web 包整包缺失（247 节全 404，目录名带空格），但多传一个
+      type=app 就指向 appcourse.sflep.com 的哈希目录，247/247 全部 200、161 节带答案。
+      改动：① scoAddr 两段式回退（先 web，确认 404 才问 app，不能无条件传——
+      英文三课会 ret:-1）；② 主引擎接入 pagecontrol 解析（复用 jp_engine），
+      不再把所有非 et-* 课件一律拒刷；③ 抓取失败能区分 404/OSS NoSuchKey/权限/网络，
+      并在汇总列出「因平台资源缺失跳过」的完整清单。
+      实测：cid=2482 的 52 节 crate=0 修复 43 节，剩 8 节是录音/人机对话（无标准答案）。
+v4.7.1: 按两份独立审计整改。① 日语模式补齐 5 道主流程门禁（isPausing/滑块、额度记账、
+      removeNoCaptcha、节间冷却、长休息）——以前是零冷却零额度的裸循环，最容易触发风控；
+      ② 打通「修 0 分」默认路径（以前入口强拦必须勾选，且默认勾选排除已完成节，
+      导致主功能跑一遍什么都不做）；③ 补 lane_done，结果卡不再永远显示 0；
+      ④ 纯阅读/录音节的 score.scaled 改传空值（官方对非 objective 从不写该字段，
+      实测 L2 会原样保存我们传的值）；⑤ 日语 scaled 改为按 interactions 派生，
+      消除「88 分但只有 5 题」的数学矛盾；⑥ 「仅刷时长」不再把平台空值洗成 "0"。
 v4.7.0: 日语课并入 GUI。新增第 4 个任务模式「日语课」（pagecontrol 课件），
       引擎在 src/jp_engine.py，与英语课的 et-* 解析完全隔离。
       纯 HTTP 拿答案（不用 Playwright），默认自动挑出「已完成但 crate=0」的节重刷。
@@ -86,7 +101,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.7.0"
+APP_VERSION = "4.7.2"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -900,21 +915,50 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         if not template_url:
             parse_err = f"拿不到课件地址（{_err or '未知'}）"
         else:
-            html = _fetch_sco_template(session, template_url)
+            # v4.7.2：用带原因的版本，能区分「平台资源 404」与「网络问题」
+            html, fetch_err = _fetch_sco_template_detail(session, template_url)
             if not html:
-                parse_err = "课件页面抓取失败"
+                parse_err = fetch_err or "课件页面抓取失败"
+                if "不存在" in parse_err or "404" in parse_err:
+                    # 平台侧资源缺失：这节我们根本拿不到题目，记录下来
+                    result["courseware_missing"] = True
             else:
                 sco_info = parse_sco(html)
                 questions = sco_info['elements']
                 # ★ v4.6.5：区分「真没题」和「不是这套框架」
                 #   et-* 框架的课件一定有 <et-item>（哪怕只是纯阅读）。
-                #   连 <et-item> 都没有 → 是另一套课件系统（如大学日语的 pagecontrol）。
-                #   这个判据很硬：实测 英语课 100% 有、日语课 100% 没有。
                 sco_info['is_et_framework'] = ('<et-item' in html)
+
+                # ★ v4.7.2：pagecontrol 课件（app 包 / 日语课）也能解析了。
+                #   以前这里直接判 unsupported，于是 cid=2482 的 247 节全部拒刷。
+                #   实测 app 包的答案是 <input data-solution="...">，与日语课同构，
+                #   所以直接复用 jp_engine.parse_questions。
+                #   注意：这里只补「有答案的客观题」，录音/写作仍归为不可做。
                 if not sco_info['is_et_framework'] and not sco_info.get('has_checking'):
-                    parse_err = ("这节用的是另一套课件系统（pagecontrol / exam.js，"
-                                 "不是 et-* 框架），题库解析不了")
-                    result["unsupported_sco"] = True
+                    try:
+                        import jp_engine as _JP
+                        _qs = _JP.parse_questions(html)
+                        if _qs:
+                            # 归一成主引擎的 question 结构
+                            questions = [{
+                                'tag': q['type'],
+                                'kind': ('fill-in' if q['type'] in
+                                         ('filling', 'fillinglong') else
+                                         ('true-false' if q['type'] == 'tf' else 'choice')),
+                                'answer': q.get('answer') or '',
+                                'scored': bool(q.get('doable')),
+                                'progress': True,
+                                'id': q['id'],
+                            } for q in _qs if q.get('doable') and q.get('answer')]
+                            sco_info['elements'] = questions
+                            sco_info['is_pagecontrol'] = True
+                            result["pagecontrol"] = True
+                    except Exception:
+                        questions = []
+                    if not questions:
+                        parse_err = ("这节用的是 pagecontrol 课件，"
+                                     "但页面上没有可解析的答案（可能是录音/写作类）")
+                        result["unsupported_sco"] = True
     except Exception as e:
         parse_err = f"解析异常：{type(e).__name__}: {e}"
     result["sco_info"] = sco_info
@@ -1115,20 +1159,37 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         sco_type = 'subjective'
     result["sco_type"] = sco_type
 
+    # ★ v4.6.6（改动 3）：非 objective 分支的 scaled/raw 改为空串。
+    #   官方 sco_main.js 的 C(e) 里，两行写入都被 `"objective"===R.type &&` 短路：
+    #       "objective"===R.type && (n.set("cmi.score.raw",...),
+    #                                n.set("cmi.score.scaled",...))
+    #   （逐字见 docs/AUDIT_crate_result.md:52-62，Q1 证据 1）
+    #   所以 no_interaction / subjective 节，官方 `GetValue('cmi.score.scaled')`
+    #   拿到的是空串 → savescoinfo 的 crate= 是空参（AUDIT Q2，:103-196）；
+    #   lms.js 的 defaultData 里 score.scaled/raw 初值也是 ""（AUDIT :326-332）。
+    #   我们以前显式传 "0"，那是平台不会产生的值。
+    #   ⚠️ 这一步**不改变用户在列表页看到的东西**：isscored=false 的节，L1 恒显示"无"，
+    #      传 "0" 与传 "" 在 L1 完全一样（AUDIT :336-377 的 L1/L2 分层；实测见
+    #      docs/AUDIT_crate_ab_test.md:19-26 与 tools/_exp_l2_scaled.py）。
+    #      改的是 L2（getscoinfo_v7 的 cmi 数据体）字段值与官方的对齐。
+    #   ★ objective 分支一个字都没动。
     if sco_type == 'objective':
         cstatus_val = istats["completion"]
         progress_str = istats["progress"]
         scaled_val = istats["scaled"]
+        raw_val = istats["raw"]
     elif sco_type == 'no_interaction' or has_checking:
         # 对齐官方 C(!0)：这类课时平台自己就标 completed + progress=1
         cstatus_val = "completed"
         progress_str = "1"
-        scaled_val = "0"          # 无客观题 → 官方从不算 scaled（保持 0，不虚报）
+        scaled_val = ""           # 官方对非 objective 节从不写 scaled → 值为空
+        raw_val = ""              # raw 与 scaled 同一处短路，同样为空（AUDIT Q5 :406）
     else:
-        # subjective（有元素但一个都不计分，如纯阅读/录音跟读）：如实反映，scaled 保持 0
+        # subjective（有元素但一个都不计分，如纯阅读/录音跟读）：如实反映
         cstatus_val = istats["completion"]
         progress_str = istats["progress"]
-        scaled_val = "0"
+        scaled_val = ""
+        raw_val = ""
 
     result["elements"] = istats["total"]
     result["scored_elements"] = istats["scored"]
@@ -1138,7 +1199,10 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     # savescoinfo 的 progress 参数是 0~100 的百分比整数（不是 0~1）
     progress_pct = str(int(round(float(progress_str) * 100))) if progress_str not in ('', None) else "0"
 
-    now_utc = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    # ★ v4.6.6（改动 4）：cci.submit_time 改为毫秒 epoch 字符串。
+    #   官方 sco_main.js 的 C(e)：`var t=Date.now().toString()` … `n.set("cci.submit_time",t)`
+    #   （逐字见 docs/AUDIT_crate_result.md:52-62 / Q5 :412）。
+    #   我们以前写的是 ISO 时间 "2026-12-25T05:07:27"，键对、**值格式错**。
     data_obj = {
         "cmi": {
             "completion_status": cstatus_val,
@@ -1147,12 +1211,16 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
             "location": "",
             "exit": "",
             "progress_measure": progress_str,
-            "score": {"scaled": scaled_val, "raw": istats["raw"], "min": "0", "max": "100"},
+            # 改动 3：raw 用派生得到的 raw_val（objective 取自 istats，其余为空串）
+            # 改动 5：删掉 "min"/"max"。官方 sco_main.js 全文 0 次出现 score.min/score.max，
+            #        lms.js 的 defaultData 里也没有这两个键（AUDIT Q5 :407）——纯自造字段。
+            "score": {"scaled": scaled_val, "raw": raw_val},
             "session_time": str(int(elapsed)),
             "success_status": "unknown",
             "total_time": str(learned_total),
             "mode": "normal",
-            "timestamp": now_utc,
+            # 改动 5：删掉 "timestamp"。官方 0 次出现 cmi.timestamp，defaultData 无此键
+            #        （AUDIT Q5 :411）。
         },
         "adl": {"data": []},
         "cci": {
@@ -1166,7 +1234,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                 "play": {"offline_media_id": ""},
             },
             "retry_count": "0",
-            "submit_time": now_utc,
+            "submit_time": str(int(time.time() * 1000)),
         },
     }
     full_data = json.dumps(data_obj, ensure_ascii=False)
@@ -1585,7 +1653,7 @@ def _js_escape(s):
     return ''.join(result)
 
 
-def welearn_get_sco_addr(session, cid, scoid):
+def welearn_get_sco_addr(session, cid, scoid, force_type=None):
     """获取 SCO 内容的模板 URL。
     返回 (template_url: str|None, error: str|None)
 
@@ -1600,39 +1668,81 @@ def welearn_get_sco_addr(session, cid, scoid):
        → 本题就是 addr 本身指向的那个 html（题目由 pagecontrol/exam.js 在父框架里渲染）
        → **没有 et-* 标签**，解析器必然拿到 0 个元素
 
-    以前遇到 B 会因为匹配不到 `#/数字/` 而直接返回 None，
-    于是"没解析到题目 → interactions 空 → 但仍提交完成" →
-    平台上就是 crate=0。现在 B 至少能把页面本身取回来，
-    再由 parse_sco 判定"不是 et 课件"，让上层如实报错而不是硬刷。
-    """
-    try:
-        ref = f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={cid}&sco={scoid}"
-        resp = session.post(AJAX_SCO_URL,
-                            data={'action': 'scoAddr', 'cid': cid, 'scoid': scoid},
-                            headers=_build_headers(ref), timeout=15)
-        data = resp.json()
-        if data.get('ret') != 0 or 'addr' not in data:
-            return None, f"scoAddr 返回异常: {resp.text[:200]}"
+    ★ v4.7.2（关键发现，cid=2482 实测）：
+       `scoAddr` 支持一个 **type 参数**，不同取值指向**不同的存储**：
 
-        addr_full = data['addr']
-        raw_path = addr_full.split('|')[0]
-        sco_url = 'https:' + raw_path if raw_path.startswith('//') else raw_path
+         type 省略/"web" → //centercourseware.sflep.com/<英文课程名>/...  ← 可能 404
+         type="app"      → https://appcourse.sflep.com/<32位哈希>/...      ← 真实课件
+
+       cid=2482《实用综合教程(第三版)1》的 web 包**整个缺失**（247 节全部 404），
+       但 app 包 **247/247 全部 200**，其中 161 节带完整答案。
+       原因是 web 目录名带空格（`an integrated skills course 1 for ...`），
+       平台打包时目录名非法，OSS 上没有这个 key；而 app 包用的是纯哈希目录，没这个问题。
+
+       ⚠️ 不能无条件加 type=app：英文三课（cid 2415/2416/2417）传 app 会返回 `ret:-1`
+          （它们只有 web 包）。所以必须是**先 web、404 才回退 app** 的两段式。
+
+    force_type: 可强制指定 "web" / "app"（None = 两段式自动）
+    """
+    ref = f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={cid}&sco={scoid}"
+
+    def _query(ctype):
+        """取一次 scoAddr。返回 (url|None, err|None)；ret!=0 时 url=None 且 err 带原因"""
+        data = {'action': 'scoAddr', 'cid': cid, 'scoid': scoid}
+        if ctype:
+            data['type'] = ctype
+        try:
+            resp = session.post(AJAX_SCO_URL, data=data,
+                                headers=_build_headers(ref), timeout=15)
+            js = resp.json()
+        except Exception as e:
+            return None, f"scoAddr 请求失败（{type(e).__name__}）"
+        if js.get('ret') != 0 or 'addr' not in js:
+            return None, f"scoAddr 返回 ret={js.get('ret')}"
+        raw_path = js['addr'].split('|')[0]
+        url = 'https:' + raw_path if raw_path.startswith('//') else raw_path
 
         # A. SCORM：hash 路由 #/2/4-3 → data/2/4-3.html
-        match = re.search(r'#/(\d+)/([\d\-]+)', sco_url)
-        if match:
-            unit = int(match.group(1))
-            file = match.group(2)
-            base_path = sco_url.split('#')[0].rsplit('/', 1)[0]
-            return f"{base_path}/data/{unit}/{file}.html", None
+        m = re.search(r'#/(\d+)/([\d\-]+)', url)
+        if m:
+            base_path = url.split('#')[0].rsplit('/', 1)[0]
+            return f"{base_path}/data/{m.group(1)}/{m.group(2)}.html", None
+        # B. pagecontrol：addr 本身就是一个 html（带 query）
+        if re.search(r'\.html(\?|$)', url):
+            return url, None
+        return None, f"无法解析 SCO URL: {url[:120]}"
 
-        # B. pagecontrol 课件：addr 本身就是一个 html（带 query）
-        if re.search(r'\.html(\?|$)', sco_url):
-            return sco_url, None
+    if force_type:
+        return _query(force_type)
 
-        return None, f"无法解析 SCO URL: {sco_url}"
-    except Exception as e:
-        return None, str(e)
+    url, err = _query(None)
+
+    # ── v4.7.2 两段式回退：web 地址 404 时改问 app 包 ──
+    # 只在**确认是平台侧资源缺失**时才回退，避免对网络抖动也去试 app
+    if url:
+        missing = False
+        try:
+            probe = session.get(url, headers=_build_headers(ref), timeout=20)
+            body = probe.text or ""
+            code = getattr(probe, "status_code", None)
+            missing = (code == 404 or
+                       (len(body) < 1000 and ("NoSuchKey" in body or "<Error>" in body)))
+        except Exception:
+            missing = False        # 网络异常不回退，交给上层重试
+        if missing:
+            url2, _err2 = _query("app")
+            if url2:
+                try:
+                    p2 = session.get(url2, headers=_build_headers(ref), timeout=20)
+                    c2 = getattr(p2, "status_code", None)
+                    # app 包判定：拿到 200 且内容够大；若对象没有 status_code（测试替身），
+                    # 只看内容长度，避免因属性缺失被误判为不可用
+                    if (c2 == 200 or c2 is None) and len(p2.text or "") > 1000:
+                        return url2, None      # app 包可用
+                except Exception:
+                    pass
+            # app 也不行 → 保留原始 web 地址，让上层报 404
+    return url, err
 
 
 def _fetch_sco_template(session, template_url):
@@ -1651,6 +1761,39 @@ def _fetch_sco_template(session, template_url):
         return resp.text
     except Exception:
         return None
+
+
+def _fetch_sco_template_detail(session, template_url):
+    """抓 SCO 模板，**带失败原因**。返回 (html|None, reason:str)
+
+    ★ v4.7.2：以前 `_fetch_sco_template` 把所有失败都吞成 None，
+      上层只能报"课件页面抓取失败"，分不清是：
+        · 平台资源不存在（HTTP 404 / OSS NoSuchKey）—— 不是我们能修的
+        · 网络超时 / 连接重置 —— 可以重试
+        · 权限不足（401/403）—— 会话过期
+      这个问题在 cid=2482 上暴露得很明显：52 节的课件全部 404
+      （目录名带空格，平台打包时就不对），但日志只说"抓取失败"，
+      用户以为是网络问题。
+    """
+    try:
+        resp = session.get(template_url, headers=_build_headers(), timeout=15)
+    except Exception as e:
+        return None, f"网络异常（{type(e).__name__}）"
+    if resp.status_code == 404:
+        return None, "平台课件资源不存在（HTTP 404）"
+    if resp.status_code in (401, 403):
+        return None, f"无权限访问课件（HTTP {resp.status_code}），会话可能已过期"
+    if resp.status_code != 200:
+        return None, f"课件返回 HTTP {resp.status_code}"
+    if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "ascii"):
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        if (resp.encoding or "").lower() in ("iso-8859-1", "ascii"):
+            resp.encoding = "utf-8"
+    body = resp.text or ""
+    # OSS 的 NoSuchKey 会返回一段 XML 报错，长度很短
+    if len(body) < 1000 and ("NoSuchKey" in body or "<Error>" in body):
+        return None, "平台课件资源不存在（OSS NoSuchKey）"
+    return body, ""
 
 
 # ── 官方作答元素清单 ──────────────────────────────────
@@ -2229,18 +2372,22 @@ def _curriculum_worker(app):
                                           progress_cb=_cb)
 
             # ★ v4.6.5：不支持的课件类型，单独报，别让它混进"自检失败"里
+            # v4.7.2：再分「课件资源 404」和「类型不支持」，前者谁都修不了
             if r.get("note") == "unsupported":
                 with stats_lock:
                     counters["way1_fail"] += 1
                     counters["way2_fail"] += 1
                     counters["unsupported"] = counters.get("unsupported", 0) + 1
+                    if r.get("courseware_missing"):
+                        counters["courseware_missing"] = \
+                            counters.get("courseware_missing", 0) + 1
+                        counters.setdefault("missing_list", []).append(loc)
                 app.message_queue.put({
                     "type": "log_warning",
                     "text": f'  ⏭ {loc} 跳过：{r.get("parse_err") or "课件类型不支持"}'})
                 app.message_queue.put({
                     "type": "log",
-                    "text": f'     这节没提交，平台不会出现 0 分记录。'
-                            f'要拿这节的完成度只能人工在网页上做。'})
+                    "text": f'     这节没提交，平台不会出现 0 分记录。'})
                 app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
                                        "elapsed": 0, "target": 0, "verified": None,
                                        "base": 0, "capped": False,
@@ -2419,17 +2566,40 @@ def _curriculum_worker(app):
     app.message_queue.put({"type": "log",
                            "text": f'✅ 进度 {processed[0]}/{total}｜剩余 {total - processed[0]} 个'})
 
-    # ★ v4.6.5：跳过的小节单独报——这类课件（如大学日语）我们做不了，
-    #   硬刷只会得到 crate=0。明确告诉用户，比让它混在"失败"里更有用。
+    # ★ v4.6.5：跳过的小节单独报——这类课件我们做不了，硬刷只会得到 crate=0。
+    #   v4.7.2：再细分两类，因为处理方式完全不同：
+    #     · 课件类型不支持（如日语 pagecontrol）→ 走日语模式
+    #     · 平台课件资源 404（如 cid=2482 目录名带空格）→ 谁都修不了，只能找老师
     _skip = counters.get("unsupported", 0)
-    if _skip:
+    _missing = counters.get("courseware_missing", 0)
+    _missing_list = counters.get("missing_list") or []
+    if _skip or _missing:
         app.message_queue.put({
             "type": "log_warning",
-            "text": f'⏭ 有 {_skip} 节因课件类型不支持被跳过（不是失败，也没有提交）。'})
-        app.message_queue.put({
-            "type": "log",
-            "text": f'   这些节（常见于《大学日语》等 pagecontrol 课件）需要人工在网页上完成。'
-                    f'以前的版本会硬刷成 crate=0，反而更显眼。'})
+            "text": f'⏭ 有 {_skip + _missing} 节被跳过（不是失败，也**没有提交**）。'})
+        if _missing:
+            app.message_queue.put({
+                "type": "log_error",
+                "text": f'   其中 {_missing} 节是**平台课件资源不存在（HTTP 404）**。'
+                        f'这不是网络问题，也不是工具问题——'
+                        f'平台服务器上就没有这些课件文件。'})
+            app.message_queue.put({
+                "type": "log",
+                "text": f'   这类小节只能在网页上人工点开（如果平台自己都打不开），'
+                        f'或者联系任课老师重新发布课程。'})
+            for _loc in _missing_list[:10]:
+                app.message_queue.put({"type": "log", "text": f'     · {_loc}'})
+            if len(_missing_list) > 10:
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'     · …… 还有 {len(_missing_list) - 10} 节（完整清单见日志）'})
+            for _loc in _missing_list[10:]:
+                app.message_queue.put({"type": "log", "text": f'     · {_loc}'})
+        if _skip - _missing > 0:
+            app.message_queue.put({
+                "type": "log",
+                "text": f'   另有 {_skip - _missing} 节是课件类型不支持'
+                        f'（常见于《大学日语》等 pagecontrol 课件），用「日语课」模式处理。'})
 
     # v4.4：学时账目小结——被打回绝大多数是「学时对不上」，这里直接把账摊开
     if gap_stat["lessons"]:
@@ -2527,16 +2697,27 @@ def _jp_worker(app):
                                "way2_ok": 0, "way2_fail": 0, "stopped": True})
         return
 
+    # ★ S1（v4.6.6 修复）：选题口径改为「勾选 ∪ crate=0」。
+    #   旧逻辑是二分：sel 非 None 就只按勾选跑，sel 为 None 才挑 crate=0。
+    #   但 _on_start_task 在此之前已强拦「sel 为空/None」，所以后者是**死代码**；
+    #   而 _default_selection() 只勾「未完成」的节，crate=0 的节全都是「已完成」，
+    #   于是默认一个都挑不到 —— 点「自动识别并修复 0 分记录」什么也不修。
+    #   依据：docs/AUDIT_jp_result.md S1（:37-97）。
+    #   现在：勾了的按勾选跑；此外任何「已完成但 crate=0」的坏数据一律补进来修，
+    #        这才是这个按钮字面承诺的行为。
     sel = getattr(app, "_selected_scids", None)
+    _sel_set = {str(s) for s in (sel or ())}
     todo = []
+    _auto_added = 0
     for l in lessons:
         sid = str(l.get("id"))
         is_done = str(l.get("iscomplete")) == "已完成"
         is_zero = JP.needs_repair(l)
-        # 未勾选状态：只自动挑 crate=0 的；勾过就按勾选来
-        if sel is not None:
-            if sid not in sel:
-                continue
+        if _sel_set:
+            if sid not in _sel_set:
+                if not is_zero:
+                    continue
+                _auto_added += 1      # 没勾但 crate=0 → 自动补进来
         else:
             if not is_zero:
                 continue
@@ -2549,9 +2730,14 @@ def _jp_worker(app):
         "type": "log_warning",
         "text": f"📘 日语课：共 {len(lessons)} 节，本次待处理 {n_vis} 节"
                 f"（其中 {n_zero} 节是正确率 0 的修复）"})
+    if _auto_added:
+        app.message_queue.put({
+            "type": "log",
+            "text": f"   ↳ 其中 {_auto_added} 节你没勾但正确率是 0，已自动补进来"
+                    f"（勾选的节照常处理）"})
     if not todo:
         app.message_queue.put({"type": "log",
-                               "text": "没有需要处理的节（没有 crate=0 的，也没勾选其它）"})
+                               "text": "没有需要处理的节：既没有勾选，也没有 crate=0 的记录"})
         app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
                                "way2_ok": 0, "way2_fail": 0, "stopped": False})
         return
@@ -2562,6 +2748,21 @@ def _jp_worker(app):
         getattr(app, "curriculum_rate", 100), list) else 100)
     crate = _clamp(crate, 0, 100)
 
+    # ★ S2（v4.6.6 修复）：日语模式以前完全绕过主流程的 5 道门禁，等于
+    #   「零冷却、零额度、不记账、不查平台锁定」的纯串行循环。cid=2722 有 198 节，
+    #   这样跑比英语课更容易触发风控。依据 docs/AUDIT_jp_result.md S2（:101-124）。
+    #   这里照抄英语课 _curriculum_worker 的写法补齐：
+    #     · welearn_check_gates —— isPausing 平台锁定 + checkNoCaptcha 滑块（防封号关键）
+    #     · _quota_add          —— 单日额度记账（跨运行累计）
+    #     · welearn_end_sco     —— 离开 SCO，清「待人工验证」标记
+    #     · cooldown_every      —— 每 N 节休息
+    #     · big_break_every     —— 每 N 节长休息
+    cooldown_every = int(getattr(app, "cooldown_every", 4) or 0)
+    cooldown_range = getattr(app, "cooldown_range", (400, 900))
+    big_every = int(getattr(app, "big_break_every", 0) or 0)
+    big_range = getattr(app, "big_break_range", (1800, 3600))
+    done_here = 0
+
     ok_n = fail_n = skip_n = 0
     for i, (l, vis_ok, is_zero, is_done) in enumerate(todo, 1):
         if app.stop_requested:
@@ -2571,6 +2772,17 @@ def _jp_worker(app):
         app.message_queue.put({"type": "lesson_progress", "lane": 0,
                                "loc": f"U{unit} {name}", "elapsed": 0,
                                "target": learn_sec, "timelitsec": 0})
+        # ── S2 门禁 1：平台是否已经锁定我们（isPausing / 滑块）──
+        try:
+            blocked, why = welearn_check_gates(app.session, uid, cid)
+        except Exception as e:
+            blocked, why = False, ""
+            app.message_queue.put({"type": "log_warning",
+                                   "text": f"  ⚠ 闸门检查异常（继续跑）：{e}"})
+        if blocked:
+            app.message_queue.put({"type": "log_error", "text": f"🛑 {why}"})
+            app.stop_requested = True
+            break
         if not vis_ok:
             app.message_queue.put({
                 "type": "log_warning",
@@ -2617,25 +2829,99 @@ def _jp_worker(app):
                             timelitsec=int(js.get("timelitsec") or 0),
                             stop_check=lambda: app.stop_requested,
                             progress_cb=_cb)
-        if not res["ok"]:
+
+        # ── S3（v4.6.6 修复）：必须发 lane_done ──
+        #   _on_start_task 开跑前把 _done_count/_ok_count/_fail_count 归零，
+        #   而这 5 个计数器**只由 lane_done 写入**（见 _handle_message）。
+        #   日语模式以前不发这条消息 → 结果卡永远显示「0 节 · 成功 0 · 失败 0」，
+        #   即使刚修了 12 节；_lane_state 的 done 也永不置 True，进度行的绿勾/✗ 失效。
+        #   依据：docs/AUDIT_jp_result.md S3（:127-153）。
+        #   字段照英语课 :2278-2290 的 lane_done 抄，selfcheck 用「回读 crate 不是 0」判。
+        _after = None
+        _selfcheck = None
+        _detail = ""
+        if res["ok"]:
+            time.sleep(random.uniform(2.0, 3.0))
+            st = JP.read_state(app.session, cid, uid, classid, unit, sid) or {}
+            _after = str(st.get("crate"))
+            if _after not in ("0", "0.0"):
+                ok_n += 1
+                _selfcheck = True
+                _detail = f"平台 crate={_after}"
+                app.message_queue.put({
+                    "type": "log_success",
+                    "text": f"  ✓ 题 {res['questions']}/{res['submitted']} · "
+                            f"crate {l.get('crate')} → {_after} · {st.get('iscomplete')}"})
+            else:
+                # ★ S3 附带修正：回读仍是 0 就**不能**打绿勾说"完成"。
+                #   旧版这里一律 log_success，等于假报成功（自检也永远看不出来）。
+                fail_n += 1
+                _selfcheck = False
+                _detail = (f"平台回读 crate={_after}（仍是 0，这一节没修好）")
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f"  ⚠ 题 {res['questions']}/{res['submitted']} 已提交，"
+                            f"但平台回读 crate 仍是 0 —— 这一节没修好"
+                            f"（常见于题目做不了，或平台未接受这次提交）"})
+        else:
             app.message_queue.put({
                 "type": "log_error",
                 "text": f"  ✗ {res['reason']}"})
             fail_n += 1
-        else:
-            time.sleep(random.uniform(2.0, 3.0))
-            st = JP.read_state(app.session, cid, uid, classid, unit, sid) or {}
-            after = str(st.get("crate"))
-            app.message_queue.put({
-                "type": "log_success",
-                "text": f"  ✓ 题 {res['questions']}/{res['submitted']} · "
-                        f"crate {l.get('crate')} → {after} · {st.get('iscomplete')}"})
-            if after not in ("0", "0.0"):
-                ok_n += 1
-            else:
-                fail_n += 1
+            _selfcheck = False
+            _detail = res.get("reason", "")
+
+        # ── S2 门禁 2：离开 SCO，清「待人工验证」标记（官方 EndSCO(true) 行为）──
+        try:
+            welearn_end_sco(app.session, uid)
+        except Exception:
+            pass
+
+        # ── S2 门禁 3：单日额度记账（跨运行累计，与英语课同一本账）──
+        try:
+            if res["ok"]:
+                _q = _quota_add(getattr(app, "_config", None), lessons=1,
+                                seconds=int(learn_sec or 0))
+                if _q["lessons"] % 5 == 0:
+                    app.message_queue.put({
+                        "type": "log",
+                        "text": f'📒 今日累计 {_q["lessons"]} 节 / '
+                                f'{_q["seconds"] // 60} 分钟'})
+        except Exception:
+            pass
+
+        app.message_queue.put({
+            "type": "lane_done", "lane": 0, "loc": f"U{unit} {name}",
+            # S3：用引擎回传的真实停留秒数（jp_engine 现在会填 res["elapsed"]）
+            "elapsed": int(res.get("elapsed") or learn_sec),
+            "target": learn_sec,
+            "verified": None, "base": 0, "capped": False,
+            "way1": bool(res.get("way1")), "way2": bool(res.get("way2")),
+            "auto_commit": False,
+            "selfcheck": _selfcheck,
+            "selfcheck_detail": _detail,
+            "sco_type": "", "elements": int(res.get("questions", 0) or 0),
+            "stopped": bool(app.stop_requested)})
+
+        # ── S2 门禁 4/5：节间冷却 + 长休息 ──
+        done_here += 1
+        if not app.stop_requested:
+            if cooldown_every and done_here % cooldown_every == 0:
+                rest = random.randint(cooldown_range[0], cooldown_range[1])
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'☕ 休息 {rest}s（降低集中完成特征）'})
+                _sleep_interruptible(rest, lambda: app.stop_requested)
+            if big_every and done_here % big_every == 0 and not app.stop_requested:
+                rest = random.randint(big_range[0], big_range[1])
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'🛋 长休息 {rest // 60} 分钟（模拟离开，压低连续完成特征）'})
+                _sleep_interruptible(rest, lambda: app.stop_requested)
+
         app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
-        time.sleep(random.uniform(1.5, 3.0))
+        if not app.stop_requested:
+            time.sleep(random.uniform(1.5, 3.0))
 
     app.message_queue.put({"type": "log", "text": "─" * 55})
     app.message_queue.put({
@@ -2802,13 +3088,23 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
         #   就会把一节"没做过题"的课时标成已完成，正好造出"完成但无作答"的矛盾账。
         #   现在：读不到就保持 not_attempted / 0，只报学时。
         _prog = cmi.get('progress') or '0'
-        _crate = cmi.get('crate') or '0'
+        # ★ v4.6.6（改动 1b，最高优先级）：这里以前写的是
+        #       _crate = cmi.get('crate') or '0'
+        #   平台的空值 '' 被 `or` 吞掉变成 "0"，再由下面的 _clamp 原样发出去 ——
+        #   等于**主动把平台原本空着的 crate 改写成 "0"**。
+        #   依据：docs/AUDIT_crate_result.md:549-580（Q4 限定 + 改动 1b）、
+        #        docs/AUDIT_crate_ab_test.md:19-26（B 组实测：传空平台接受并存空，
+        #        A 组实测：传 "0" 在 L1 也显示"无"，说明"0"是我们造的、不是平台的）。
+        #   所以只区分「字段不存在(None)」与「值为空('')」：前者兜底，后者原样保留。
+        _raw_crate = cmi.get('crate')
+        _crate = '' if _raw_crate is None else str(_raw_crate).strip()
+        # crate 收进 0~100（平台存过 900 这种值）；空值不再参与夹取
+        if _crate:
+            try:
+                _crate = str(_clamp(int(float(_crate)), 0, 100))
+            except (TypeError, ValueError):
+                _crate = '0'
         _cstatus = cmi.get('cstatus') or 'not_attempted'
-        # crate 收进 0~100（平台存过 900 这种值）
-        try:
-            _crate = str(_clamp(int(float(_crate)), 0, 100))
-        except (TypeError, ValueError):
-            _crate = '0'
         ok = welearn_time_finalize(session, cid, uid, scoid,
                                    _prog, _crate, _cstatus,
                                    str(elapsed), str(init_total + elapsed))
@@ -4690,18 +4986,27 @@ class WelearnApp:
             self.status_label.configure(text="● 等待登录 / 选择课程",
                                         text_color=("#b45309", "#e0b070"))
             return
+        # ★ S1（v4.6.6 修复）：mode 必须**先取**，再判勾选。
+        #   旧版这两行在拦截之后（4734），而日语模式需要豁免「必须勾选」。
+        #   _jp_worker 会自己把「已完成但 crate=0」的节补进来修，
+        #   所以日语模式允许 _selected_scids 为空/None 就开跑。
+        #   依据：docs/AUDIT_jp_result.md S1（:37-97）与 lead 的改动方案 A。
+        mode = self.task_mode_var.get()  # curriculum / lessononly / timeonly / japanese
+        _is_jp_auto = (mode == "japanese")
+
         if self._selected_scids is None:
-            self._log("[!] 小节列表还在读取：稍等一下，或点课程旁的「刷新」重读", "log_error")
-            return
-        if not self._selected_scids:
+            if not _is_jp_auto:
+                self._log("[!] 小节列表还在读取：稍等一下，或点课程旁的「刷新」重读", "log_error")
+                return
+            self._selected_scids = set()   # 日语模式：空集合交给 worker 自己挑
+        if not self._selected_scids and not _is_jp_auto:
             self._log("[!] 还没勾选任何小节：点「选择小节…」勾上要跑的，再开始", "log_error")
             return
 
-        mode = self.task_mode_var.get()  # curriculum / lessononly / timeonly
-
         # 今日额度用完了：先问一次，别让人看到「一启动就停」以为坏了
         self._quota_override = False
-        if mode in ("curriculum", "lessononly"):
+        # ★ S2（v4.6.6）：日语模式也要过单日额度预检（以前只有 curriculum/lessononly）
+        if mode in ("curriculum", "lessononly", "japanese"):
             try:
                 left = _quota_left(getattr(self, "_config", None),
                                    getattr(self, "daily_lesson_cap", 24))
@@ -4814,6 +5119,17 @@ class WelearnApp:
         if mode == "timeonly":
             planned = sum(1 for it in _lessons
                           if it["scoid"] in _sel and it.get("visible"))
+        elif mode == "japanese":
+            # ★ S1（v4.6.6）：日语模式的处理面 = 勾选 ∪「已完成且 crate=0」。
+            #   与 _jp_worker 的选题口径保持一致，否则这里会算出 0 并提前 return,
+            #   用户根本走不到 worker（旧版就是这样：默认 planned=0 直接退出）。
+            def _is_jp_zero(it):
+                raw = it.get("raw") or {}
+                return (str(raw.get("iscomplete", "")).strip() == "已完成"
+                        and str(raw.get("crate", "")).strip() in ("0", "0.0"))
+            planned = sum(1 for it in _lessons
+                          if (it["scoid"] in _sel or _is_jp_zero(it))
+                          and it.get("visible"))
         else:
             # ★ v4.6.4：不再排除已完成——已完成但 crate=0 的坏数据要靠重刷来修。
             # 只有"已完成且看起来正常"的节才在默认勾选之外（用户想刷也能手动勾）。
@@ -4833,7 +5149,7 @@ class WelearnApp:
         if mode == "japanese":
             _jp_zero = 0
             for it in _lessons:
-                if it["scoid"] not in _sel or not it.get("visible"):
+                if not it.get("visible"):
                     continue
                 raw = it.get("raw") or {}
                 if str(raw.get("iscomplete", "")).strip() == "已完成" and \
@@ -4841,9 +5157,11 @@ class WelearnApp:
                     _jp_zero += 1
             _redo_warn += ("\n📘 日语课模式：走 pagecontrol 专用解析（不是 et-*），单线程串行。\n")
             if _jp_zero:
-                _redo_warn += f"   其中 {_jp_zero} 节的正确率是 0，会被修成正常分数。\n"
+                _redo_warn += (f"   全课有 {_jp_zero} 节的正确率是 0，"
+                               f"没勾也会被自动捡起来修。\n")
         est_h = avg_dur * planned / 3600.0 / lanes
-        msg = (f"本次勾选 {len(_sel)} 个小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
+        _sel_desc = (f"勾选 {len(_sel)} 个" if _sel else "未勾选（自动挑 crate=0 的）")
+        msg = (f"本次{_sel_desc}小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
                f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n"
                f"{_redo_warn}"
                f"\n运行期间请保持窗口打开，可以最小化。\n"
@@ -5079,7 +5397,10 @@ class WelearnApp:
                 valid = {it["scoid"] for it in lessons if it.get("visible")}
                 if prev is not None and prev.get("customized"):
                     kept = {s for s in prev.get("selected", set()) if s in valid}
-                    if self.task_mode_var.get() != "timeonly":
+                    # ★ S1（v4.6.6）：日语模式不剔除已完成——它的主功能就是
+                    #   「重刷已完成但 crate=0 的节」，剔掉等于把修复对象全删了。
+                    #   依据 docs/AUDIT_jp_result.md S1（:73-88）。timeonly 本来也不剔。
+                    if self.task_mode_var.get() not in ("timeonly", "japanese"):
                         kept -= {it["scoid"] for it in lessons if it.get("done")}
                     self._selected_scids = kept
                     self._scope_customized = True
@@ -5101,7 +5422,8 @@ class WelearnApp:
             if lessons:
                 self._scope_lessons = lessons
                 sel = self._selected_scids
-                if sel is not None and self.task_mode_var.get() != "timeonly":
+                # ★ S1（v4.6.6）：日语模式同样不剔除已完成（理由同上，见 units_loaded）
+                if sel is not None and self.task_mode_var.get() not in ("timeonly", "japanese"):
                     done_ids = {it["scoid"] for it in lessons if it.get("done")}
                     self._selected_scids = {s for s in sel if s not in done_ids}
                 self._remember_scope()

@@ -210,6 +210,212 @@ def main():
     for k in ("check_visible", "submit_one", "read_state", "needs_repair"):
         ck(f"_jp_worker 用到 {k}", k in body)
 
+    # ══════════════════════════════════════════════════════════════
+    # [10] S1/S2/S3 行为级验证（v4.6.6）
+    #      审计员指出 [8]/[9] 里那批 `in src` 是假断言——只证明字符串存在，
+    #      不证明代码真的这么跑。这一节用 stub app 真跑一遍 _jp_worker，
+    #      断言「选出了哪些节」「调用了哪些门禁」「发了哪些消息」。
+    #      依据：docs/AUDIT_jp_result.md S1/S2/S3。
+    # ══════════════════════════════════════════════════════════════
+    print("\n[10] S1/S2/S3 行为验证（stub app 真跑 _jp_worker）")
+
+    import welearn_gui as GG
+
+    class _Q:
+        def __init__(self):
+            self.msgs = []
+
+        def put(self, m):
+            self.msgs.append(m)
+
+        def types(self):
+            return {m.get("type") for m in self.msgs}
+
+        def of(self, t):
+            return [m for m in self.msgs if m.get("type") == t]
+
+    class _App:
+        """够用的 stub：不碰网络、不碰 Tk。"""
+
+        def __init__(self, lessons, sel):
+            self.session = object()
+            self.selected_cid = "2722"
+            self.uid = "14548904"
+            self.classid = "794063"
+            self.units = [{"unitname": "U0"}, {"unitname": "U1"}]
+            self.message_queue = _Q()
+            self.stop_requested = False
+            self._selected_scids = sel
+            self.jp_learn_sec = 1
+            self.curriculum_rate = 100
+            self.cooldown_every = 0      # 测试里不真的睡
+            self.big_break_every = 0
+            self.allow_offhours = True
+            self._config = {}
+            self.lessons = lessons
+
+    # 3 节样本，形状照 AUDIT S1 的推演：
+    #   A = 已完成 + crate=0   ← 要修的对象
+    #   B = 未完成             ← 默认勾选只会有它
+    #   C = 已完成 + crate=100 ← 不该动
+    _LES = [
+        {"id": "m-4-1-1", "name": "课文1", "iscomplete": "已完成", "crate": "0",
+         "isvisible": "true", "_unit": 0},
+        {"id": "m-4-1-2", "name": "课文2", "iscomplete": "未完成", "crate": "无",
+         "isvisible": "true", "_unit": 0},
+        {"id": "m-4-1-3", "name": "课文3", "iscomplete": "已完成", "crate": "100",
+         "isvisible": "true", "_unit": 0},
+    ]
+
+    # 所有网络/休眠调用一律打桩，并记录调用痕迹
+    _calls = []
+
+    GG.in_active_window = lambda *a, **kw: (True, "")
+    GG.welearn_get_units = lambda *a, **kw: [{"unitname": "U0"}]
+    GG.welearn_get_lessons = lambda s, cid, uid, u, cl: list(_LES) if u == 0 else []
+    GG.welearn_check_gates = lambda *a, **kw: (_calls.append("gate"), (False, ""))[1]
+    GG.welearn_end_sco = lambda *a, **kw: _calls.append("end_sco")
+    GG._quota_add = lambda cfg, lessons=0, seconds=0: (
+        _calls.append("quota"), {"lessons": lessons, "seconds": seconds})[1]
+    GG._sleep_interruptible = lambda s, sc: _calls.append("sleep")
+    # jp_engine 的 submit_one / read_state：只记录被处理了哪些 scoid
+    _submitted = []
+    _orig_ctx = dict(J._ctx)
+
+    def _fake_submit(session, cid, uid, classid, scoid, **kw):
+        _submitted.append(str(scoid))
+        return {"ok": True, "reason": "", "questions": 3, "submitted": 3,
+                "way1": True, "way2": True, "raw1": '{"ret":0}', "raw2": '{"ret":0}',
+                "crate_after": None}
+    J.submit_one = _fake_submit
+    J.read_state = lambda *a, **kw: {"iscomplete": "已完成", "crate": "100",
+                                     "learntime": "00:05:00", "isvisible": "true"}
+
+    # 让 startsco 返回成功（worker 里直接 post，用 stub session）
+    class _Resp:
+        text = '{"ret":0,"useSeconds":100,"timelitsec":1800}'
+        status_code = 200
+        encoding = "utf-8"
+
+        def json(self):
+            import json as _j
+            return _j.loads(self.text)
+
+    class _Sess:
+        def post(self, *a, **kw):
+            return _Resp()
+
+        def get(self, *a, **kw):
+            return _Resp()
+
+    # ── S1-1：_selected_scids 为空集（界面允许日语模式不勾就开跑）──
+    _calls.clear()
+    _submitted.clear()
+    app1 = _App(_LES, set())
+    app1.session = _Sess()
+    GG._jp_worker(app1)
+    ck("S1 空勾选时 _jp_worker 仍挑出 crate=0 的节",
+       _submitted == ["m-4-1-1"], _submitted)
+    ck("S1 没有去动「已完成+crate=100」的节", "m-4-1-3" not in _submitted, _submitted)
+
+    # ── S1-2：_selected_scids 为 None（未初始化）也不该崩、仍能挑 ──
+    _calls.clear()
+    _submitted.clear()
+    app2 = _App(_LES, None)
+    app2.session = _Sess()
+    GG._jp_worker(app2)
+    ck("S1 _selected_scids=None 时也能挑出 crate=0 的节",
+       _submitted == ["m-4-1-1"], _submitted)
+
+    # ── S1-3：勾了未完成的 B，同时 crate=0 的 A 也要被补进来 ──
+    _calls.clear()
+    _submitted.clear()
+    app3 = _App(_LES, {"m-4-1-2"})
+    app3.session = _Sess()
+    GG._jp_worker(app3)
+    ck("S1 勾选 ∪ crate=0：勾的 B 和自动补的 A 都处理",
+       set(_submitted) == {"m-4-1-1", "m-4-1-2"}, _submitted)
+
+    # ── S2：门禁真的被调用了 ──
+    ck("S2 调用了 welearn_check_gates（isPausing/滑块）",
+       "gate" in _calls, _calls)
+    ck("S2 调用了 _quota_add（单日额度记账）", "quota" in _calls)
+    ck("S2 调用了 welearn_end_sco（清待验证标记）", "end_sco" in _calls)
+    ck("S2 每节都过闸门（调用次数 = 处理节数）",
+       _calls.count("gate") == len(_submitted),
+       {"gate": _calls.count("gate"), "submitted": len(_submitted)})
+    ck("S2 每节都记账（次数 = 处理节数）",
+       _calls.count("quota") == len(_submitted),
+       {"quota": _calls.count("quota"), "submitted": len(_submitted)})
+
+    # ── S2-2：冷却真的会触发 ──
+    _calls.clear()
+    _submitted.clear()
+    app4 = _App(_LES, set())
+    app4.session = _Sess()
+    app4.cooldown_every = 1       # 每 1 节就休息，便于断言
+    GG._sleep_interruptible = lambda s, sc: _calls.append("sleep")
+    GG._jp_worker(app4)
+    ck("S2 cooldown_every 生效（每节后都休息）",
+       _calls.count("sleep") == len(_submitted) and len(_submitted) >= 1,
+       {"sleep": _calls.count("sleep"), "n": len(_submitted)})
+    GG._sleep_interruptible = lambda s, sc: _calls.append("sleep")
+
+    # ── S2-3：平台锁定时必须停手（不能一路硬刷）──
+    _calls.clear()
+    _submitted.clear()
+    GG.welearn_check_gates = lambda *a, **kw: (True, "平台判定存在刷课行为，已锁定 30 分钟")
+    app5 = _App(_LES, set())
+    app5.session = _Sess()
+    GG._jp_worker(app5)
+    ck("S2 平台锁定时一节都不提交", _submitted == [], _submitted)
+    ck("S2 平台锁定时置 stop_requested", app5.stop_requested is True,
+       app5.stop_requested)
+    ck("S2 锁定原因写进日志",
+       any("锁定" in str(x.get("text", "")) for x in app5.message_queue.msgs),
+       [x.get("text", "")[:40] for x in app5.message_queue.of("log_error")])
+    GG.welearn_check_gates = lambda *a, **kw: (False, "")
+
+    # ── S3：lane_done 真的发了出来 ──
+    _calls.clear()
+    _submitted.clear()
+    app6 = _App(_LES, set())
+    app6.session = _Sess()
+    GG._jp_worker(app6)
+    _types = app6.message_queue.types()
+    ck("S3 消息里出现 lane_done", "lane_done" in _types, sorted(_types))
+    _ld = app6.message_queue.of("lane_done")
+    ck("S3 lane_done 条数 = 处理节数", len(_ld) == len(_submitted),
+       {"lane_done": len(_ld), "submitted": len(_submitted)})
+    ck("S3 lane_done 带 selfcheck 字段（回读 crate 不是 0 → True）",
+       bool(_ld) and _ld[0].get("selfcheck") is True,
+       _ld[0] if _ld else None)
+    ck("S3 lane_done 带 way1/way2", bool(_ld) and _ld[0].get("way1") is True
+       and _ld[0].get("way2") is True, _ld[0] if _ld else None)
+    ck("S3 lane_done 带 loc（进度行能显示是哪节）",
+       bool(_ld) and "课文1" in str(_ld[0].get("loc", "")),
+       _ld[0].get("loc") if _ld else None)
+
+    # ── S3-2：回读 crate 仍是 0 时 selfcheck 必须是 False（不能假报成功）──
+    _calls.clear()
+    _submitted.clear()
+    J.read_state = lambda *a, **kw: {"iscomplete": "已完成", "crate": "0",
+                                     "learntime": "00:05:00", "isvisible": "true"}
+    app7 = _App(_LES, set())
+    app7.session = _Sess()
+    GG._jp_worker(app7)
+    _ld7 = app7.message_queue.of("lane_done")
+    ck("S3 回读 crate 仍为 0 时 selfcheck=False（不假报）",
+       bool(_ld7) and _ld7[0].get("selfcheck") is False,
+       _ld7[0].get("selfcheck") if _ld7 else None)
+    ck("S3 这种情况 fail 计数会算失败",
+       any("仍是 0" in str(x.get("text", "")) or x.get("type") == "log_error"
+           for x in app7.message_queue.msgs))
+
+    # 恢复被打桩的上下文，避免影响别的测试
+    J._ctx.clear()
+    J._ctx.update(_orig_ctx)
+
     print("\n" + "=" * 62)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     print("=" * 62)

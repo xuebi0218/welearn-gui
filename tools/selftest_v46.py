@@ -341,6 +341,96 @@ def main():
     check("解析失败不再静默 pass", 'parse_err' in _src3)
     check("worker 里把跳过单独计数", '"unsupported": 0' in _src3)
 
+    # ── 6g. v4.7.2：app 包回退 + pagecontrol 解析（cid=2482 实测）──
+    print("\n[6g] app 包回退与 pagecontrol 解析")
+
+    class _FakeScoSess:
+        """模拟 scoAddr：web 返回 404 地址，app 返回可用地址。"""
+
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, **kw):
+            d = kw.get('data') or {}
+            self.calls.append(dict(d))
+            t = d.get('type')
+            if t == 'app':
+                body = _json.dumps({"ret": 0, "addr":
+                                    "https://appcourse.sflep.com/a09da8531b50441f90db8bef8bd84d48"
+                                    "/unit_01/main9.html?m-1-1-9|Book 1 Unit 1"})
+            else:
+                body = _json.dumps({"ret": 0, "addr":
+                                    "//centercourseware.sflep.com/an integrated skills course/"
+                                    "unit_01/main9.html?m-1-1-9|Book 1 Unit 1"})
+            return FakeResp(body)
+
+        def get(self, url, **kw):
+            # web 地址返回 404 + OSS 报错；app 地址返回 200 大页面
+            if "appcourse" in url:
+                html = ('<div data-controltype="filling" data-id="u1_9_1" data-score="10">'
+                        '<input type="text" data-solution="vocational" readonly></div>'
+                        '<div data-controltype="filling" data-id="u1_9_2" data-score="10">'
+                        '<input type="text" data-solution="industrial" readonly></div>') * 30
+                return FakeResp(html)
+            return FakeResp('<Error><Code>NoSuchKey</Code></Error>')
+
+    _s = _FakeScoSess()
+    _url, _err = G.welearn_get_sco_addr(_s, '2482', 'm-1-1-9')
+    check("web 404 时回退到 appcourse", _url and "appcourse" in _url, (_url or "")[:70])
+    check("回退时真的传了 type=app",
+       any(c.get('type') == 'app' for c in _s.calls), _s.calls)
+    check("先试 web 再试 app（两段式）",
+       len(_s.calls) >= 2 and _s.calls[0].get('type') != 'app', len(_s.calls))
+
+    # app 包 200 时不应回退（避免对正常 web 包做多余请求）
+    class _GoodWebSess:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, **kw):
+            d = kw.get('data') or {}
+            self.calls.append(dict(d))
+            return FakeResp(_json.dumps({"ret": 0, "addr":
+                                         "//centercourseware.sflep.com/ok/unit_01/main1.html?m-1-1-1"}))
+
+        def get(self, url, **kw):
+            return FakeResp('<et-item>' + '<x>' * 500)
+
+    _g = _GoodWebSess()
+    _u2, _ = G.welearn_get_sco_addr(_g, '2415', 'm-1-1-1')
+    check("web 可用时不去试 app", all(c.get('type') != 'app' for c in _g.calls), _g.calls)
+
+    # pagecontrol 解析（复用 jp_engine）
+    _pc = ('<div data-controltype="filling" data-id="u1_9_1" data-score="10">'
+           '<input type="text" data-itemtype="input" data-solution="vocational" readonly></div>'
+           '<div data-controltype="choice" data-id="u1_9_2" data-score="10">'
+           '<ul data-itemtype="options">'
+           '<li><span><span>A.</span></span><span>aa</span></li>'
+           '<li data-solution=""><span><span>B.</span></span><span>bb</span></li>'
+           '</ul></div>')
+    import jp_engine as _J
+    _pq = _J.parse_questions(_pc)
+    check("pagecontrol 页面能被解析", len(_pq) == 2, len(_pq))
+    check("填空题答案取到", _pq and _pq[0]["answer"] == "vocational",
+       _pq[0]["answer"] if _pq else None)
+    check("选择题答案取到（li data-solution=''）",
+       len(_pq) > 1 and _pq[1]["answer"] == "bb",
+       _pq[1]["answer"] if len(_pq) > 1 else None)
+
+    # 录音/写作仍应判不可做
+    _rec = '<div data-controltype="record" data-id="r1"></div>'
+    _rq = _J.parse_questions(_rec)
+    check("录音题判为不可做", _rq and _rq[0]["doable"] is False)
+
+    # 源码层：_fetch_sco_template_detail 存在且区分 404
+    _src4 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
+                              'welearn_gui.py'), encoding='utf-8').read()
+    check("有 _fetch_sco_template_detail", "def _fetch_sco_template_detail" in _src4)
+    check("能区分 404", "平台课件资源不存在（HTTP 404）" in _src4)
+    check("能区分 OSS NoSuchKey", "NoSuchKey" in _src4)
+    check("记录 courseware_missing", 'result["courseware_missing"] = True' in _src4)
+    check("主引擎接入了 pagecontrol 解析", "jp_engine as _JP" in _src4)
+
     # ── 7. 协议字段 ──
     print("\n[7] 协议字段类型")
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
