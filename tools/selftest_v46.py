@@ -431,6 +431,41 @@ def main():
     check("记录 courseware_missing", 'result["courseware_missing"] = True' in _src4)
     check("主引擎接入了 pagecontrol 解析", "jp_engine as _JP" in _src4)
 
+    # ── 6h. v4.7.3：三处遗留文案/误报修复 ──
+    print("\n[6h] 学时文案、跳过误报")
+    _src5 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
+                              'welearn_gui.py'), encoding='utf-8').read()
+
+    # 1) 「学时缺口正是打回未完成的来源」这条错误断言必须消失
+    #    （注释里记录历史是允许的，所以只查去掉注释后的代码）
+    def _code_only(s):
+        out = []
+        for ln in s.splitlines():
+            t = ln.split("#")[0]
+            out.append(t)
+        return "\n".join(out)
+    _code5 = _code_only(_src5)
+    check("代码里不再断言「学时缺口→打回未完成」",
+          "这个缺口正是" not in _code5)
+    check("代码里不再把 timelitsec 累加成「平台要求 N 分钟」门槛",
+          "平台要求 {need_min} 分钟" not in _code5)
+    check("学时小结改为如实报「本轮学时」", "本轮学时" in _code5)
+    check("学时小结注明 timelitsec 是封顶值", "是封顶值不是门槛" in _code5)
+
+    # 2) 跳过（unsupported）不能算失败，也不能显示「平台未确认」
+    check("lane_done 里区分 unsupported",
+          '_is_skip = bool(msg.get("unsupported"))' in _src5)
+    check("跳过的节不再计入 _fail_count",
+          "if _is_skip:" in _src5 and "_fail_count" in _src5)
+    check("跳过显示为「跳过」而不是「平台未确认」",
+          'w["pct"].configure(text="跳过")' in _src5)
+    check("跳过有独立文案",
+          "这节做不了（录音/写作/课件缺失）" in _src5)
+
+    # 3) 结果卡单独报跳过数
+    check("结果卡有 _skip_count", "self._skip_count = 0" in _src5)
+    check("结果卡汇总里带跳过数", "· 跳过 {skip_n}" in _src5)
+
     # ── 7. 协议字段 ──
     print("\n[7] 协议字段类型")
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src',
