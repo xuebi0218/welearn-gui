@@ -2,6 +2,11 @@
 """
 Welearn 刷课工具 GUI
 整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
+v4.7.3: 修三处遗留误报。① 「学时账目」小结仍沿用 v4.4 的旧论断（把学时缺口说成
+      打回成因）——v4.6 已证伪（timelitsec 是封顶不是门槛），且它按 timelitsec 累加
+      成「平台要求 N 分钟」，把上限当门槛，数字本身也错。改成如实报「本轮学时 N 分钟」。② 录音/写作这类做不了的小节（note=unsupported）被算进
+      「失败」并在界面标 ✗「平台未确认」——可它们根本没提交。现在单独显示「跳过」。
+      ③ 结果卡汇总加上跳过数。
 v4.7.2: 修「课件 404 导致整课刷不了」。实测 cid=2482《实用综合教程(第三版)1》：
       scoAddr 的 web 包整包缺失（247 节全 404，目录名带空格），但多传一个
       type=app 就指向 appcourse.sflep.com 的哈希目录，247/247 全部 200、161 节带答案。
@@ -101,7 +106,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.7.2"
+APP_VERSION = "4.7.3"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -2601,27 +2606,24 @@ def _curriculum_worker(app):
                 "text": f'   另有 {_skip - _missing} 节是课件类型不支持'
                         f'（常见于《大学日语》等 pagecontrol 课件），用「日语课」模式处理。'})
 
-    # v4.4：学时账目小结——被打回绝大多数是「学时对不上」，这里直接把账摊开
+    # ★ v4.4 学时账目小结 —— v4.7.3 重写
+    #   旧版说「缺 N 分钟 —— 这个缺口正是"打回未完成"的来源」，**这条结论已被 v4.6 证伪**：
+    #     · timelitsec 是学时**上限**（到点停表），不是必须达标的下限
+    #     · 真实账号里 132 节已完成的学时中位仅 134 秒，全部没被打回
+    #   而且它还按 timelitsec 累加成"平台要求 300 分钟"，把上限当成门槛，数字本身就是错的。
+    #   现在只如实报「本轮共学了多少分钟」，不再断言任何"缺口→打回"的因果关系。
     if gap_stat["lessons"]:
-        need_min = gap_stat["need"] // 60
         got_min = gap_stat["got"] // 60
-        miss = max(0, gap_stat["need"] - gap_stat["got"])
-        ratio = gap_stat["got"] / gap_stat["need"] if gap_stat["need"] else 1.0
-        if ratio >= 0.95:
-            app.message_queue.put({
-                "type": "log_success",
-                "text": f'📊 学时账目：{gap_stat["lessons"]} 节，平台要求 {need_min} 分钟，'
-                        f'入账 {got_min} 分钟 —— 账是平的，隔天复核不会被挑'})
-        else:
-            app.message_queue.put({
-                "type": "log_warning",
-                "text": f'📊 学时账目：{gap_stat["lessons"]} 节，平台要求 {need_min} 分钟，'
-                        f'入账 {got_min} 分钟，缺 {miss // 60} 分钟（{ratio:.0%}）'
-                        f' —— 这个缺口正是"打回未完成"的来源'})
-            app.message_queue.put({
-                "type": "log",
-                "text": f'   补法：用「刷课并计时」再跑一趟，按每节 {max(1, miss // max(1, gap_stat["lessons"]) // 60)} '
-                        f'分钟补；或明天跑 {max(1, miss // 1800)} 节即可补齐'})
+        cap_note = ""
+        if gap_stat["need"]:
+            cap_note = f'（课时上限合计 {gap_stat["need"] // 60} 分钟，是封顶值不是门槛）'
+        app.message_queue.put({
+            "type": "log",
+            "text": f'⏱ 本轮学时：{gap_stat["lessons"]} 节累计入账 {got_min} 分钟{cap_note}'})
+        app.message_queue.put({
+            "type": "log",
+            "text": f'   完成状态由作答记录决定（上一行的「平台确认✓/✗」才是判据）；'
+                    f'学时只影响"学了多少分钟"这一列，不影响是否算完成。'})
 
     app.message_queue.put({"type": "curriculum_complete",
                            "way1_ok": counters["way1_ok"], "way1_fail": counters["way1_fail"],
@@ -5185,6 +5187,8 @@ class WelearnApp:
         self._ok_count = 0
         self._fail_count = 0
         self._fail_list = []
+        self._skip_count = 0        # v4.7.3：跳过的节（录音/写作/课件缺失），不算失败
+        self._skip_list = []
         if hasattr(self, "result_card") and self.result_card.winfo_ismapped():
             self.result_card.pack_forget()
         if hasattr(self, "prog_badge"):
@@ -5448,7 +5452,17 @@ class WelearnApp:
                 gain = 0
             self._earned_sec = getattr(self, "_earned_sec", 0) + gain
             self._done_count = getattr(self, "_done_count", 0) + 1
-            if msg.get("way1") and msg.get("way2"):
+            # ★ v4.7.3：unsupported（跳过）不能再算成"失败"。
+            #   旧版把它计入 _fail_count，界面上还标 ✗「平台未确认」——
+            #   可这节**根本没提交**，"平台未确认"是错的描述，
+            #   用户会以为是提交失败，实际是录音题做不了。
+            _is_skip = bool(msg.get("unsupported"))
+            if _is_skip:
+                self._skip_count = getattr(self, "_skip_count", 0) + 1
+                self._skip_list = getattr(self, "_skip_list", [])
+                if msg.get("loc"):
+                    self._skip_list.append(msg["loc"])
+            elif msg.get("way1") and msg.get("way2"):
                 self._ok_count = getattr(self, "_ok_count", 0) + 1
             else:
                 self._fail_count = getattr(self, "_fail_count", 0) + 1
@@ -5463,10 +5477,17 @@ class WelearnApp:
                 #   绿勾 / "平台未确认" / "已提交·未核实"，不再一律写"已完成"。
                 st["selfcheck"] = msg.get("selfcheck")
                 st["selfcheck_detail"] = msg.get("selfcheck_detail", "")
+                st["unsupported"] = _is_skip
                 w = self.lane_rows.get(lane)
                 if w:
                     _sc = msg.get("selfcheck")
-                    if _sc is False:
+                    if _is_skip:
+                        # 跳过：不是失败，也不是"平台未确认"（根本没提交）
+                        w["dot"].configure(text="⏭", text_color=("#64748b", "#94a3b8"))
+                        w["bar"].set(1.0)
+                        w["pct"].configure(text="跳过")
+                        w["info"].configure(text="这节做不了（录音/写作/课件缺失）")
+                    elif _sc is False:
                         w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
                         w["bar"].set(1.0)
                         w["pct"].configure(text="100%")
@@ -5583,9 +5604,14 @@ class WelearnApp:
             self.result_title.configure(text=title)
             mm, ss = divmod(earned, 60)
             self.result_big.configure(text=f"{mm:02d}:{ss:02d}")
-            self.result_sub.configure(
-                text=f"{done_n} 节 · 成功 {ok_n} · 失败 {fail_n}"
-                     + (f" · 平均 {earned // max(1, done_n)}s/节" if done_n else ""))
+            # v4.7.3：跳过（录音/写作/课件缺失）单独计，不算失败
+            skip_n = int(getattr(self, "_skip_count", 0))
+            _sub = f"{done_n} 节 · 成功 {ok_n} · 失败 {fail_n}"
+            if skip_n:
+                _sub += f" · 跳过 {skip_n}"
+            if done_n:
+                _sub += f" · 平均 {earned // max(1, done_n)}s/节"
+            self.result_sub.configure(text=_sub)
             if fails:
                 names = "、".join(f[:18] for f in fails[:3])
                 more = "" if len(fails) <= 3 else f" 等 {len(fails)} 节"
