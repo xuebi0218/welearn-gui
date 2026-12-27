@@ -23,7 +23,8 @@ s = io.open(SRC, encoding="utf-8").read()
 
 print("\n【1】版本与常量")
 m = re.search(r'APP_VERSION = "([\d.]+)"', s)
-check("版本号 4.4.4", m and m.group(1) == "4.4.4", m.group(1) if m else "未找到")
+check("版本号不低于 4.4.4", m and tuple(int(x) for x in m.group(1).split(".")) >= (4, 4, 4),
+      m.group(1) if m else "未找到")
 
 print("\n【2】源码级防护")
 check("worker 入口规范化 mycrate",
@@ -33,7 +34,7 @@ check("随机区间双向夹紧（min/max 兜底）",
 check("取到 crate 后再夹一次",
       "crate = _clamp(int(crate), 0, 100)" in s)
 check("随机范围拒绝 >100",
-      "正确率最高 100%，请不要填超过 100 的值" in s)
+      "随机正确率需在 0~100 之间（输入范围校验）" in s)
 check("输入框实时截断方法存在",
       "def _on_rate_key(self, event=None):" in s)
 check("输入框已绑定 KeyRelease",

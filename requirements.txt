@@ -1,0 +1,4 @@
+customtkinter>=5.2
+requests>=2.26
+Pillow>=9.0
+brotli

@@ -1,6 +1,7 @@
 # Build outputs
 dist/
 build/
+*.spec
 
 # Python
 __pycache__/
@@ -65,3 +66,17 @@ docs/recon/_hunt_*
 docs/recon/_*.json
 docs/recon/_*.html
 _hunt_*.txt
+
+# 真机取证/桌面截图/一次性探针（含账号、平台数据、本机路径，不入库）
+backups/
+tools/_gui_shots/
+tools/_*.py
+tools/run_cleanup_phase3.py
+docs/recon/record_zero_*/
+docs/recon/v48_live_survey_*
+docs/recon/v480_live_survey_*
+docs/PLAN_record_writing_zero.md
+_all4.json
+_ck4.txt
+_ids4.json
+_t.py

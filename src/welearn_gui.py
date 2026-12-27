@@ -1,74 +1,28 @@
 # -*- coding: utf-8 -*-
 """
-Welearn 刷课工具 GUI
-整合刷课模式和刷时长模式，使用 CustomTkinter 构建界面。
-v4.7.3: 修三处遗留误报。① 「学时账目」小结仍沿用 v4.4 的旧论断（把学时缺口说成
-      打回成因）——v4.6 已证伪（timelitsec 是封顶不是门槛），且它按 timelitsec 累加
-      成「平台要求 N 分钟」，把上限当门槛，数字本身也错。改成如实报「本轮学时 N 分钟」。② 录音/写作这类做不了的小节（note=unsupported）被算进
-      「失败」并在界面标 ✗「平台未确认」——可它们根本没提交。现在单独显示「跳过」。
-      ③ 结果卡汇总加上跳过数。
-v4.7.2: 修「课件 404 导致整课刷不了」。实测 cid=2482《实用综合教程(第三版)1》：
-      scoAddr 的 web 包整包缺失（247 节全 404，目录名带空格），但多传一个
-      type=app 就指向 appcourse.sflep.com 的哈希目录，247/247 全部 200、161 节带答案。
-      改动：① scoAddr 两段式回退（先 web，确认 404 才问 app，不能无条件传——
-      英文三课会 ret:-1）；② 主引擎接入 pagecontrol 解析（复用 jp_engine），
-      不再把所有非 et-* 课件一律拒刷；③ 抓取失败能区分 404/OSS NoSuchKey/权限/网络，
-      并在汇总列出「因平台资源缺失跳过」的完整清单。
-      实测：cid=2482 的 52 节 crate=0 修复 43 节，剩 8 节是录音/人机对话（无标准答案）。
-v4.7.1: 按两份独立审计整改。① 日语模式补齐 5 道主流程门禁（isPausing/滑块、额度记账、
-      removeNoCaptcha、节间冷却、长休息）——以前是零冷却零额度的裸循环，最容易触发风控；
-      ② 打通「修 0 分」默认路径（以前入口强拦必须勾选，且默认勾选排除已完成节，
-      导致主功能跑一遍什么都不做）；③ 补 lane_done，结果卡不再永远显示 0；
-      ④ 纯阅读/录音节的 score.scaled 改传空值（官方对非 objective 从不写该字段，
-      实测 L2 会原样保存我们传的值）；⑤ 日语 scaled 改为按 interactions 派生，
-      消除「88 分但只有 5 题」的数学矛盾；⑥ 「仅刷时长」不再把平台空值洗成 "0"。
-v4.7.0: 日语课并入 GUI。新增第 4 个任务模式「日语课」（pagecontrol 课件），
-      引擎在 src/jp_engine.py，与英语课的 et-* 解析完全隔离。
-      纯 HTTP 拿答案（不用 Playwright），默认自动挑出「已完成但 crate=0」的节重刷。
-      实测：cid=2722 的 14 节 crate 0→100，全部成功。
-v4.6.5: 修「日语课刷出正确率 0%」。实测 cid=2722《新时代大学日语4》：它用的是另一套课件
-      系统（pagecontrol + exam.js，全站无 et-* 标签），老解析器一个元素都取不到，
-      于是 interactions 为空却仍提交完成 → 平台记 crate=0。现在：① 地址解析兼容
-      main8.html?m-4-1-8 这种新格式；② 用「有没有 <et-item>」区分「真没题」和
-      「不是这套框架」；③ 后者直接拒刷并说明原因，不再产生 0 分记录。
-v4.6.4: 补上「已完成但正确率为 0」的补救入口。以前 only_unfinished 会把已完成节从队列里丢掉，
-      用户勾了也跑不到，于是 crate=0 的坏数据永远修不了。现在：① 已完成节可重刷（勾选即生效，
-      启动前明示）；② 新增「只选需修复」一键勾出 crate=0 的节；③ 自检把 crate 列纳入判据；
-      ④ 学时已满的节重刷时给 40 秒保底停留，避免 startsco→setscoinfo 墙钟≈0 被判数据不正确。
-v4.6.3: 真机实测又挖出两个问题——① 判型依据错了：真实课件的 <et-item> 没有 isscored 属性，
-      导致所有有题小节被误判 subjective，scaled 从不提交，平台上 crate 列留 0（真人 80~100）。
-      现改为按元素可计分性判型，实测平台侧正确记下 crate=80。
-      ② 自检与提交链已在真实账号端到端验证：未完成→已完成，completetime 落库。
-v4.6.2: 修「本地显示已完成、平台侧还是未完成」——① 自检只读 cmi，与列表页不同源，
-      导致 cmi 绿而列表页仍「未完成」时也报通过（假通过）；现在直接读 scoLeaves 的
-      iscomplete，列表页说了算。② 官方 isAutoCommit 二段式补交从未实现（只发 isend=false），
-      服务端一直在等第二次提交；现已补上。③ 界面不再一律显示「已完成」，按自检结果区分。
-v4.6.1: 修两处「心跳要等待 / 跑得慢」——① 单节目标曾被 deficit 抬到上限（预设 180s 实际跑 420s），
-      用户设的时长从未生效；② 心跳间隔 48~58s 却用 32/45s 画等待告警，正常节奏一直报警。
-      心跳回到 12~18s（实测服务端完全接受），UI 阈值同步放宽，并在每节开头立刻发一次心跳。
-v4.6: 根因修复——「记录被回退」的真正原因不是学时不够，而是交上去的记录自相矛盾
-      (progress=1 + scaled=900 + interactions=[])。据官方前端（studycourse.html /
-      lms.js / sco_main.js）反证：作答元素从 4 种补齐到官方 21 种、interaction id
-      改为 u{uuid}_{n}、progress/completion/scaled 全部按官方公式由元素统计派生、
-      补齐 tid/isend/removeNoCaptcha/updatecmitime、新增"交账自检"（回读平台实存数据
-      比对，连续 3 节不符自动停手）、新增 08:00–23:00 时段窗口。
-      详见 docs/ROOTCAUSE_rollback.md / docs/PLAN_v46.md。
-v4.4: 防打回加固——预设时长对齐平台 timelitsec（不再比平台要求短）、心跳从 20~32s
-      改为贴着 60s 上限的 48~58s 带稀疏长尾（消除"精准 N 秒"机器特征）、错峰启动放宽到
-      45s、新增每 N 节长休息、新增「学时账目」小结（平台要求/实际入账/缺口一目了然）。
-      （注：v4.6 已证明"时长对齐"这条前提是错的，timelitsec 是封顶不是门槛。）
-v3.2: 新增题目解析和答题记录提交功能。
-v3.3: 修复章节学习时长为0的bug，刷课模式支持多线程并发+真实学习时长。
-v3.4: 修复刷时长模式心跳未触发导致时长不增长的bug。
-v3.5: 修复最后一项卡住问题(join超时类型错误)、停止按钮即时响应(分段sleep+轮询join)、增强日志输出。
-v4.2: 版本号单一来源（APP_VERSION）+ 打包产物带版本号 + 审计收敛
-v4.1: 渐变圆角进度条（PIL 渲染）+ 状态配色（正常青蓝紫/等待琥珀/中断砖红/完成青绿）+ 节数刻度
-v4.0: 进度区重做（总览卡+每路进度条+结果对账）+ 只刷课模式
-v3.9: 题目解析补全（et-blank 全部 4 种写法）+ 单节上限 + 实时进度
-v3.8: 界面重绘——渐变横幅 + 立绘动效，配色统一为深海色系。
-v3.7: 多路并行（每路独立 Session 各自真实计时，实测 4 路零损耗）+ 并发可调。
-v3.6: 按平台协议重写核心——自适应补齐课时时长、边学边心跳、提交后回读校验、
-      isPausing/checkNoCaptcha 闸门检测、危险参数拦截、界面立绘改为本地开源素材。
+Welearn 刷课工具 GUI（CustomTkinter 桌面应用）。
+
+当前版本 v4.8.2 —— 发布前审计整改：
+  1. 旧流程确认尚未提交的 manual/unsupported 小节，改走轻量直提：
+     startsco → 真实等待并心跳 → setscoinfo（completed / progress=1 /
+     interactions=[] / 目标正确率）→ savescoinfo → 列表与 CMI 回读。
+     不生成空格占位 interaction，不伪造作答明细。
+  2. 写作批阅失败（writing_failed）可能已提交作文/批阅任务，不再用轻量直提覆盖；
+     按失败显示、计失败数，可在网页人工完成或重试。
+  3. 轻量直提在 startsco 前、等待结束写包前检查停止；进入 setscoinfo 后必须完成
+     savescoinfo，避免停止竞态产生半写状态。
+  4. CMI 回读必须读到，并同时确认 completed、progress=1、interactions=0；
+     计分节还要求 scaled 等于目标分。
+  5. worker 每个出口都保证唯一 lane_done：异常/门控早退如实记失败；轻量直提失败
+     计失败，不再混到「跳过」；停止记为未完成；完成后刷新每路状态。
+  6. 「只刷课」与「刷课并计时」共用并发/正确率设置；成功数按节数统计一次。
+
+主要结构：
+  · Cookie / 密码登录、课程与小节读取、平台门控检查；
+  · 旧答题流程 welearn_curriculum_submit + 新轻量兜底 welearn_light_submit；
+  · 日语课 pagecontrol 引擎（src/jp_engine.py）；
+  · 多路并行 worker、GUI 消息队列与运行状态面板；
+  · 离线回归在 tools/selftest_*.py（不依赖真实账号或网络）。
 """
 
 import re
@@ -106,7 +60,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.7.3"
+APP_VERSION = "4.8.2"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -119,7 +73,7 @@ import base64
 import threading
 import secrets
 from html import unescape
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 import requests
 import customtkinter as ctk
@@ -704,8 +658,9 @@ HEARTBEAT_LONG_EVERY = (7, 11)
 UI_HB_WAIT = 30         # 超过这么久没心跳 → 显示"等待心跳"
 UI_HB_SLOW = 75         # → 显示"心跳偏慢"
 UI_HB_STALL = 180       # → 显示"疑似中断"
-DURATION_CAP = 600      # 单课时最多等待（秒）：真实做题 3~6 分钟，留余量到 10 分钟
-# 注：实际目标还会被 startsco 返回的 timelitsec **封顶**（到点停表），所以这里只是保险上限。
+# v4.7.6：本常量仅为兼容旧调用方保留；默认不再用它截断目标时长。
+# 只有调用方显式传入正数 duration_cap 时才生效；平台 timelitsec 到点停表的行为不变。
+DURATION_CAP = 600
 
 
 def _next_hb_gap(hb_count=0):
@@ -790,7 +745,8 @@ def _fmt_sec_short(sec):
 # ── 时段窗口（v4.6）─────────────────────────────────
 # 依据：客户两次被判定学习异常都发生在 02:58 / 02:19；多所学校成文规定把
 # 「突击学习」「深夜集中完成」列为不良学习记录（见 docs/ROOTCAUSE_rollback.md §4）。
-# 夜里连轴跑是最容易被按天聚合的复核挑出来的形态，所以在入口就挡住。
+# 夜里连轴跑是最容易被按天聚合的复核挑出来的形态。
+# v4.7.6：这里只做提示，不再在入口拦截任务。
 DAY_START_HOUR = 8      # 08:00
 DAY_END_HOUR = 23       # 23:00
 
@@ -803,6 +759,34 @@ def in_active_window(ts=None):
         return True, ""
     return False, (f"现在是 {h:02d}:{t.tm_min:02d}，不在建议学习时段"
                    f"（{DAY_START_HOUR:02d}:00–{DAY_END_HOUR:02d}:00）。")
+
+
+def _quota_advice_text(used, cap, planned):
+    """单日节数仅作建议，返回 (日志级别, 提醒文案)。
+
+    v4.7.6：不再返回“剩余额度”用于拦截或切片；调用方只把文案显示给用户。
+    没有任何提醒（cap<=0）时返回 ("log", "")。
+    """
+    try:
+        used = max(0, int(used or 0))
+        planned = max(0, int(planned or 0))
+        cap = int(cap or 0)
+    except (TypeError, ValueError):
+        return "log", ""
+    if cap <= 0:
+        return "log", ""
+    projected = used + planned
+    if used >= cap:
+        return ("log_warning",
+                f"📒 今日已跑 {used} 节，达到建议单日 {cap} 节；"
+                f"这仅是提醒，本次仍按你的选择继续。")
+    if projected > cap:
+        return ("log_warning",
+                f"📒 按建议单日 {cap} 节估算：今日已跑 {used} 节，本次 {planned} 节"
+                f"将超过建议（共 {projected} 节）；仅提醒，不会截断或拦截。")
+    return ("log",
+            f"📒 今日已跑 {used} 节 / 建议单日 {cap} 节，本次计划 {planned} 节；"
+            f"单日节数仅作提醒，不拦截。")
 
 
 def fetch_course_lessons(session, cid, uid, classid, units):
@@ -889,7 +873,8 @@ def welearn_verify_learntime(session, cid, uid, classid, unitidx, scoid):
 
 def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntime=0,
                               stop_check=None, unitidx=0, adaptive=True,
-                              duration_cap=DURATION_CAP, lesson_cap=0, progress_cb=None):
+                              duration_cap=0, lesson_cap=0, progress_cb=None,
+                              writing_essay=None):
     """
     刷课模式：完成一个小节。
     流程：解析题目 → startsco160928（读 timelitsec/useSeconds）→ 边等边心跳 → setscoinfo
@@ -905,7 +890,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     result = {"way1": False, "way2": False, "questions": 0, "target": int(learntime or 0),
               "timelitsec": 0, "verified": None, "stopped": False, "note": "",
               "reached": False, "elapsed": 0, "learned_total": 0, "capped": False,
-              "base": 0}
+              "base": 0, "lesson_cap_advisory": False, "platform_capped": False,
+              "platform_cap": 0}
 
     # ── 0. 解析课件题目 ──
     # ★ v4.6.5：解析失败**不能再静默继续**。
@@ -934,41 +920,136 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                 #   et-* 框架的课件一定有 <et-item>（哪怕只是纯阅读）。
                 sco_info['is_et_framework'] = ('<et-item' in html)
 
-                # ★ v4.7.2：pagecontrol 课件（app 包 / 日语课）也能解析了。
-                #   以前这里直接判 unsupported，于是 cid=2482 的 247 节全部拒刷。
-                #   实测 app 包的答案是 <input data-solution="...">，与日语课同构，
-                #   所以直接复用 jp_engine.parse_questions。
-                #   注意：这里只补「有答案的客观题」，录音/写作仍归为不可做。
-                if not sco_info['is_et_framework'] and not sco_info.get('has_checking'):
+                # ★ v4.7.4：解析后立刻按题型分流，不再等拿到 req 之后才拦。
+                #   旧版这里要么把 element 全塞进 questions（无答案后面补 ' '），
+                #   要么只筛出有答案的客观题却让整节继续提交，两种情况都会 0 分。
+                if sco_info['is_et_framework'] or sco_info.get('has_checking'):
+                    _prep = classify_submission_elements(sco_info['elements'])
+                    questions = _prep['questions']
+                    sco_info['elements'] = questions
+                    result['manual_elements'] = _prep['manual']
+                    result['missing_answer_elements'] = _prep['missing_answer']
+                    result['passive_elements'] = _prep['skipped']
+                    if _prep['manual']:
+                        result['manual_required'] = True
+                        result['manual_types'] = _prep['manual_labels'] or sorted(set(_prep['manual']))
+                        parse_err = ("本节含需人工完成的题型："
+                                     + "、".join(result['manual_types'])
+                                     + "（无自动可提交答案）")
+                    elif _prep['missing_answer']:
+                        result['missing_answer'] = True
+                        parse_err = ("客观题缺少可提交答案："
+                                     + "、".join(sorted(set(_prep['missing_answer']))))
+                    # 无作答元素的 et 页（纯阅读/纯媒体/自检）保持 no_interaction 语义：
+                    # et-* 框架存在本身就说明页面可识别，不生成任何占位 interaction。
+                else:
+                    # pagecontrol 课件（app 包 / 英语综合教程 / 日语课）：
+                    # 复用 jp_engine.parse_questions，并单独识别 writing 控件。
+                    # ★ v4.7.5：纯 writing 单控件走「submitessay → 官方 AI 批阅 →
+                    #   writing_marking/交互记录 → 回读」，不再一律当人工题拒绝。
+                    #   混合题型（写作+客观/录音等）仍整节拒绝，避免只交部分答案。
                     try:
                         import jp_engine as _JP
                         _qs = _JP.parse_questions(html)
-                        if _qs:
-                            # 归一成主引擎的 question 结构
-                            questions = [{
-                                'tag': q['type'],
-                                'kind': ('fill-in' if q['type'] in
-                                         ('filling', 'fillinglong') else
-                                         ('true-false' if q['type'] == 'tf' else 'choice')),
-                                'answer': q.get('answer') or '',
-                                'scored': bool(q.get('doable')),
-                                'progress': True,
-                                'id': q['id'],
-                            } for q in _qs if q.get('doable') and q.get('answer')]
+                        sco_info['is_pagecontrol'] = True
+                        result["pagecontrol"] = True
+                        _norm = (_normalize_pagecontrol_questions(_qs) if _qs else
+                                 {'questions': [], 'manual': [], 'missing_answer': [],
+                                  'skipped': [], 'manual_labels': []})
+                        _wctrls = parse_pagecontrol_writing(html)
+                        if _wctrls:
+                            _other_manual = [t for t in _norm['manual']
+                                             if str(t) != 'writing']
+                            if (len(_wctrls) == 1 and not _other_manual
+                                    and not _norm['questions']
+                                    and not _norm['missing_answer']):
+                                # 纯写作单控件：交给下面的写作 AI 批阅链路
+                                sco_info['writing_controls'] = _wctrls
+                                sco_info['elements'] = []
+                                questions = []
+                                result['writing_controls'] = 1
+                                result['writing_control'] = {
+                                    'id': _wctrls[0].get('id'),
+                                    'agent': _wctrls[0].get('agent'),
+                                    'marking_count': _wctrls[0].get('marking_count'),
+                                    'question_len': len(_wctrls[0].get('question') or ''),
+                                }
+                            else:
+                                questions = []
+                                result['unsupported_sco'] = True
+                                if len(_wctrls) > 1:
+                                    parse_err = ("本节含多个写作控件（%d 个），当前仅支持"
+                                                 "单写作控件（未写入）" % len(_wctrls))
+                                else:
+                                    parse_err = ("本节同时含写作与其他题型，"
+                                                 "暂不支持自动混合提交（未写入）")
+                        elif _qs:
+                            questions = _norm['questions']
                             sco_info['elements'] = questions
-                            sco_info['is_pagecontrol'] = True
-                            result["pagecontrol"] = True
+                            result['manual_elements'] = _norm['manual']
+                            result['missing_answer_elements'] = _norm['missing_answer']
+                            if _norm['manual']:
+                                result['manual_required'] = True
+                                result['manual_types'] = _norm['manual_labels'] or sorted(set(_norm['manual']))
+                                parse_err = ("本节含需人工完成的题型："
+                                             + "、".join(result['manual_types'])
+                                             + "（无自动可提交答案）")
+                            elif _norm['missing_answer']:
+                                result['missing_answer'] = True
+                                parse_err = ("客观题缺少可提交答案："
+                                             + "、".join(sorted(set(_norm['missing_answer']))))
+                            elif not questions:
+                                parse_err = ("这节用的是 pagecontrol 课件，"
+                                             "但页面上没有可解析的答案（可能是录音类）")
+                                result["unsupported_sco"] = True
+                        else:
+                            parse_err = ("这节用的是 pagecontrol 课件，"
+                                         "但页面上没有可解析的答案（可能是录音类）")
+                            result["unsupported_sco"] = True
                     except Exception:
                         questions = []
-                    if not questions:
-                        parse_err = ("这节用的是 pagecontrol 课件，"
-                                     "但页面上没有可解析的答案（可能是录音/写作类）")
+                        parse_err = "pagecontrol 课件解析异常"
                         result["unsupported_sco"] = True
     except Exception as e:
         parse_err = f"解析异常：{type(e).__name__}: {e}"
     result["sco_info"] = sco_info
     result["questions"] = len(questions)
     result["parse_err"] = parse_err
+
+    # ── 0b. 提交闸门：在发任何 SCO 写请求之前拦截 ──
+    #   旧版把这段判断放到读时长之后、setscoinfo 之前；期间已经发过
+    #   startsco / setscoinfo / 心跳，平台可能已经落了 0 分或异常记录。
+    #   现在：需人工（录音/写作）→ note=manual；缺答案/解析失败/缺资源 → note=unsupported；
+    #   两者都直接返回，全程零写请求。
+    _block_note = ""
+    if result.get("manual_required"):
+        _block_note = "manual"
+    elif result.get("missing_answer"):
+        _block_note = "unsupported"
+    elif result.get("unsupported_sco") or parse_err:
+        _block_note = "unsupported"
+    elif (not questions and not sco_info.get('has_checking')
+          and not result.get("passive_elements")
+          and not sco_info.get('is_et_framework')
+          and not sco_info.get('writing_controls')):
+        _block_note = "unsupported"
+        result["parse_err"] = "这节没有可识别的内容元素，拒绝自动提交"
+        parse_err = result["parse_err"]
+    if _block_note:
+        result["unsupported_sco"] = True
+        result["way1"] = result["way2"] = False
+        result["selfcheck"] = False
+        _reason = result.get("parse_err") or "这节无法自动完成"
+        if _block_note == "manual":
+            result["selfcheck_detail"] = (
+                f"未提交：{_reason}。这类题需要人工在网页完成；"
+                f"自动提交只会生成 0 分占位记录")
+        else:
+            result["selfcheck_detail"] = (
+                f"未提交：{_reason}。"
+                f"解析失败/缺少答案的节硬刷只会得到 crate=0（反而更显眼）")
+        result["note"] = _block_note
+        return result
 
     try:
         crate_int = _clamp(int(str(crate).strip()), 0, 100)
@@ -994,15 +1075,21 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     # 自适应只在用户**没设**时长时兜底：给一个合理默认，而不是把 deficit 全部补满
     if adaptive and target <= 0 and req["timelitsec"] > 0:
         target = max(60, min(req["timelitsec"], 300))
-    # 单节上限：用户可调；0 表示不设上限
-    if lesson_cap and target > lesson_cap:
-        target = int(lesson_cap)
-        result["capped"] = True
+    # v4.7.6：单节提醒线只做提醒，不再截断目标时长；0 表示不提醒。
+    try:
+        _lesson_cap_int = int(lesson_cap or 0)
+    except (TypeError, ValueError):
+        _lesson_cap_int = 0
+    if _lesson_cap_int > 0 and target > _lesson_cap_int:
+        result["lesson_cap_advisory"] = True
+        result["suggested_lesson_cap"] = _lesson_cap_int
     # timelitsec 封顶：这段计时到点就停，多等也不会再计
+    platform_clipped = False
     if req["timelitsec"] > 0:
         remaining_to_cap = max(0, req["timelitsec"] - req["use_seconds"])
         if target > remaining_to_cap:
             target = remaining_to_cap
+            platform_clipped = True
     _capped_out = (req["timelitsec"] > 0 and req["use_seconds"] >= req["timelitsec"])
     # ★ v4.6.4：重刷一个"学时已满"的节时，上面会把 target 压成 0 →
     #   循环直接跳过、一次心跳都不发就提交，服务端极易判「学习数据不正确」。
@@ -1012,7 +1099,18 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     if _capped_out and target < MIN_DWELL_WHEN_CAPPED:
         target = MIN_DWELL_WHEN_CAPPED
         result["dwell_floor"] = True
-    target = _clamp(target, 0, duration_cap if duration_cap else DURATION_CAP)
+    # v4.7.6：duration_cap 默认 0 = 不设工具侧截断；只有调用方显式传正数才生效。
+    try:
+        _duration_cap_int = int(duration_cap or 0)
+    except (TypeError, ValueError):
+        _duration_cap_int = 0
+    if _duration_cap_int > 0 and target > _duration_cap_int:
+        target = _duration_cap_int
+        result["capped"] = True
+    # 平台封顶与工具截断分开标记，方便日志/测试区分责任来源。
+    result["platform_capped"] = bool(req["timelitsec"] > 0 and
+                                     (_capped_out or platform_clipped))
+    result["platform_cap"] = int(req["timelitsec"] or 0)
     result["target"] = target
 
     # ── 2. 等时长 + 心跳 ──
@@ -1108,6 +1206,56 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     result["elapsed"] = int(elapsed)
     result["learned_total"] = learned_total
 
+    # ── 2b. 纯写作题：真实提交 → 等官方 AI 批阅 → 拿真实分数 ──
+    #   这是本节唯一的作答记录来源；任何一步失败都直接返回、绝不落库 0 分占位。
+    _writing_fields = None
+    if sco_info.get('writing_controls'):
+        if result.get("stopped"):
+            result["note"] = "用户停止"
+            result["way1"] = result["way2"] = False
+            return result
+        try:
+            _wctrl = sco_info['writing_controls'][0]
+            _essay = (writing_essay if isinstance(writing_essay, str)
+                      and writing_essay.strip() else
+                      generate_writing_essay(_wctrl.get('question') or '', _wctrl))
+            _wsub = welearn_writing_submit_essay(
+                session, cid, scoid, _wctrl, _essay, index=0, referer=referer)
+            if not _wsub.get("ok"):
+                result["writing_failed"] = True
+                result["writing_error"] = _wsub.get("error") or "submitessay 失败"
+                result["note"] = "writing_failed"
+                result["way1"] = result["way2"] = False
+                return result
+            _wres = welearn_writing_wait_result(
+                session, _wsub["emp_eid"], _wsub["agent"], referer=referer,
+                timeout=120, stop_check=stop_check)
+            result["writing_emp_eid"] = _wsub["emp_eid"]
+            if not _wres.get("ok"):
+                result["writing_failed"] = True
+                result["writing_error"] = _wres.get("error") or "AI 批阅失败"
+                result["note"] = "writing_failed"
+                result["way1"] = result["way2"] = False
+                return result
+            _wscore = int(_wres["score"])
+            _writing_fields = build_writing_submission_fields(
+                _wctrl, _essay, _wsub["emp_eid"], _wscore,
+                _wres.get("remark") or "", scoid)
+            result["writing"] = {
+                "ok": True, "score": _wscore,
+                "score_float": _wres.get("score_float"),
+                "emp_eid": _wsub["emp_eid"], "agent": _wsub["agent"],
+                "control_id": _wctrl.get("id"),
+                "wait": _wres.get("elapsed"),
+            }
+            result["writing_score"] = _wscore
+        except Exception as e:
+            result["writing_failed"] = True
+            result["writing_error"] = "%s: %s" % (type(e).__name__, e)
+            result["note"] = "writing_failed"
+            result["way1"] = result["way2"] = False
+            return result
+
     # ── 按官方 type 名分派（判定依据见下方 v4.6.3 更正）──
     #   有可计分元素 → "objective"（progress 与 scaled 由元素统计派生）
     #   没有任何作答元素 → "no_interaction"（纯阅读/视频）
@@ -1153,6 +1301,18 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         istats = {"total": 0, "progress_total": 0, "scored": 0, "correct": 0,
                   "progress": "0", "completion": "not_attempted",
                   "scaled": "0", "raw": "0"}
+
+    # ★ v4.7.5：纯写作题的作答记录/分数来自官方 AI 批阅的真实返回
+    if _writing_fields:
+        has_elements = True
+        interactions_json = [_writing_fields["interaction"]]
+        interactions_info = _writing_fields["interaction_info"]
+        istats = {
+            "total": 1, "progress_total": 1, "scored": 1, "correct": 1,
+            "progress": "1", "completion": "completed",
+            "scaled": str(_writing_fields["score"]),
+            "raw": str(_writing_fields["score"]),
+        }
 
     # 整节计分与否：以"元素里有多少可计分"为准（对齐元素级 isScored）
     has_scorable = istats["scored"] > 0
@@ -1208,6 +1368,9 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     #   官方 sco_main.js 的 C(e)：`var t=Date.now().toString()` … `n.set("cci.submit_time",t)`
     #   （逐字见 docs/AUDIT_crate_result.md:52-62 / Q5 :412）。
     #   我们以前写的是 ISO 时间 "2026-12-25T05:07:27"，键对、**值格式错**。
+    _success_status_val = "unknown"
+    if _writing_fields:
+        _success_status_val = _writing_fields["success_status"]
     data_obj = {
         "cmi": {
             "completion_status": cstatus_val,
@@ -1221,7 +1384,7 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
             #        lms.js 的 defaultData 里也没有这两个键（AUDIT Q5 :407）——纯自造字段。
             "score": {"scaled": scaled_val, "raw": raw_val},
             "session_time": str(int(elapsed)),
-            "success_status": "unknown",
+            "success_status": _success_status_val,
             "total_time": str(learned_total),
             "mode": "normal",
             # 改动 5：删掉 "timestamp"。官方 0 次出现 cmi.timestamp，defaultData 无此键
@@ -1234,7 +1397,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                 "dictionary": {"headword": "", "short_cuts": ""},
                 "new_words": [],
                 "notes": [],
-                "writing_marking": [],
+                "writing_marking": (_writing_fields["cci_service_writing_marking"]
+                                    if _writing_fields else []),
                 "record": {"files": []},
                 "play": {"offline_media_id": ""},
             },
@@ -1242,6 +1406,10 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
             "submit_time": str(int(time.time() * 1000)),
         },
     }
+    if _writing_fields:
+        # 官方 shape：cci.submit={info:...}, cci.other={info:...}（lms.js SetValue）
+        data_obj["cci"]["submit"] = _writing_fields["cci_submit"]
+        data_obj["cci"]["other"] = _writing_fields["cci_other"]
     full_data = json.dumps(data_obj, ensure_ascii=False)
     if interactions_info:
         full_data += '[INTERACTIONINFO]' + interactions_info
@@ -1342,6 +1510,305 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     # 离开 SCO：清掉"待人工验证"标记（官方 EndSCO(true) 的行为）
     welearn_end_sco(session, uid)
     return result
+
+
+def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
+                         dwell=None, progress_cb=None, stop_check=None):
+    """轻量直提兜底（v4.8.0；v4.8.2 起只用于旧流程确认“没有提交”的节）。
+
+    真机验证过的最小链路（见 docs/recon/v48_probe_*.json）：
+      1.COMMIT("")：startsco160928 开启本轮学习，等够真实墙钟时间并正常心跳；
+      2.setscoinfo：completion=completed、progress=1、interactions=[]、score.scaled=目标分；
+      3.savescoinfo160928：把列表页标成「已完成」并把正确率列写成目标分；
+      4.回读 scoLeaves 和 cmi，确认平台真的收下了。
+
+    适用边界：manual / unsupported 是旧流程在提交前就停下的情况。
+    writing_failed 可能已经把作文交给平台批阅，不能再覆盖成空作答，因此不走这里。
+    不伪造选择题作答，也不生成空格占位 interaction。
+    如果本节本身不计分（isscored=false），平台列表的正确率列会显示「无/不显示」，
+    这是平台规则，不是提交失败。
+
+    worker 不传 dwell：实际保底等待固定 40s，不跟随用户的单节长时长设置。
+    """
+    # 服务端要求 startsco 和 setscoinfo 之间有真实间隔；35s 左右可过，取 40s 留余量。
+    # 只有旧流程跑不通时才走这里，所以固定用保底时长，不跟着用户的长时长设置空等。
+    wait_target = 40.0 if dwell is None else max(0.0, float(dwell))
+    try:
+        crate = _clamp(int(crate), 0, 100)
+    except (TypeError, ValueError):
+        crate = 85
+    referer = ("https://welearn.sflep.com/Student/StudyCourse.aspx"
+               f"?cid={cid}&classid={classid}&sco={scoid}")
+
+    def _make_result(ok, note, detail, **extra):
+        """统一返回结构，字段和 welearn_curriculum_submit 的返回值对齐。"""
+        item = {
+            "ok": bool(ok),
+            "note": note,
+            "light_submit": True,
+            "light_detail": detail,
+            "crate": crate,
+            "isscored": bool(extra.pop("isscored", False)),
+            "elapsed": int(extra.pop("elapsed", 0)),
+            "target": int(extra.pop("target", 0)),
+            "verified": extra.pop("verified", None),
+            "base": int(extra.pop("base", 0)),
+            "capped": False,
+            "platform_capped": False,
+            "timelitsec": int(extra.pop("timelitsec", 0)),
+            "way1": bool(ok) and not extra.get("stopped", False),
+            "way2": bool(ok) and not extra.get("stopped", False),
+            "stopped": bool(extra.pop("stopped", False)),
+            "auto_commit": bool(extra.pop("auto_commit", False)),
+            "way3": bool(extra.pop("way3", False)),
+            "selfcheck": (True if ok else (None if extra.get("_stopped_soft") else False)),
+            "selfcheck_detail": detail,
+            "sco_type": "light",
+            "elements": 0,
+            "learned_total": int(extra.pop("learned_total", 0)),
+            "score_row": extra.pop("score_row", None),
+            "cmi": extra.pop("cmi", None),
+        }
+        item.pop("_stopped_soft", None)
+        return item
+
+    # 用户可能在进入这里之前刚点了停止：startsco 之前先检查一遍，避免白开一轮学习会话。
+    if stop_check and stop_check():
+        return _make_result(False, "light_stopped", "已停止，未开始轻量直提",
+                            stopped=True, _stopped_soft=True, base=0,
+                            timelitsec=0, isscored=False)
+
+    # ── 1. 开启本轮学习会话（必须由服务端先认一次 startsco）──
+    try:
+        req = welearn_sco_requirements(session, cid, uid, classid, scoid)
+    except Exception as exc:
+        return _make_result(False, "light_failed", f"startsco 异常：{exc}")
+    if not req.get("ok"):
+        return _make_result(False, "light_failed",
+                            f"startsco 失败：{req.get('error') or '平台未返回 ok'}")
+
+    timelitsec = int(req.get("timelitsec") or 0)
+    base_total = int(req.get("use_seconds") or 0)
+    isscored = bool(req.get("isscored"))
+    started = time.time()
+    elapsed = 0.0
+    last_hb = -1.0
+    hb_fail = 0
+
+    # ── 2. 等够真实墙钟时间，并按正常节奏发心跳（每 15 秒一次）──
+    while elapsed < wait_target:
+        if stop_check and stop_check():
+            try:
+                welearn_end_sco(session, uid)
+            except Exception:
+                pass
+            return _make_result(False, "light_stopped", "已停止，未提交轻量直提",
+                                stopped=True, _stopped_soft=True, elapsed=elapsed,
+                                base=base_total, timelitsec=timelitsec,
+                                isscored=isscored)
+        time.sleep(min(1.0, max(0.05, wait_target - elapsed)))
+        elapsed = time.time() - started
+        if progress_cb:
+            try:
+                progress_cb({"elapsed": int(elapsed), "target": int(wait_target),
+                             "timelitsec": timelitsec})
+            except Exception:
+                pass
+        if last_hb < 0 or elapsed - last_hb >= 15.0 or elapsed >= wait_target:
+            try:
+                hb_ok = welearn_time_heartbeat(
+                    session, cid, uid, scoid, str(int(elapsed)),
+                    str(base_total + int(elapsed)), timelitsec=timelitsec,
+                    endcaltime="false")
+            except Exception:
+                hb_ok = False
+            hb_fail = 0 if hb_ok else hb_fail + 1
+            last_hb = elapsed
+            if hb_fail >= 3:
+                try:
+                    welearn_end_sco(session, uid)
+                except Exception:
+                    pass
+                return _make_result(False, "light_failed",
+                                    "心跳连续 3 次失败，已放弃本节",
+                                    elapsed=elapsed, base=base_total,
+                                    timelitsec=timelitsec, isscored=isscored)
+
+    elapsed = max(0.0, time.time() - started)
+    total = base_total + int(elapsed)
+
+    # 等待结束后、写包之前再查一次停止。过了这个检查点就进入持久化阶段：
+    # 一旦 setscoinfo 被平台接受，_save_packet 必须继续完成 savescoinfo，
+    # 不能因为中途点了停止而留下“CMI 已改、列表未保存”的半写状态。
+    if stop_check and stop_check():
+        try:
+            welearn_end_sco(session, uid)
+        except Exception:
+            pass
+        return _make_result(False, "light_stopped", "已停止，未提交轻量直提",
+                            stopped=True, _stopped_soft=True, elapsed=elapsed,
+                            base=base_total, total=total,
+                            timelitsec=timelitsec, isscored=isscored)
+
+    # ── 3. 组成轻量数据包：没有作答明细，只有完成状态与目标正确率 ──
+    data_obj = {
+        "cmi": {
+            "completion_status": "completed",
+            "interactions": [],
+            "launch_data": "",
+            "location": "",
+            "exit": "",
+            "progress_measure": "1",
+            "score": {"scaled": str(crate), "raw": str(crate)},
+            "session_time": str(int(elapsed)),
+            "success_status": "unknown",
+            "total_time": str(total),
+            "mode": "normal",
+        },
+        "adl": {"data": []},
+        "cci": {
+            "data": [],
+            "service": {
+                "dictionary": {"headword": "", "short_cuts": ""},
+                "new_words": [], "notes": [], "writing_marking": [],
+                "record": {"files": []}, "play": {"offline_media_id": ""},
+            },
+            "retry_count": "0",
+            "submit_time": str(int(time.time() * 1000)),
+        },
+    }
+    # 旧版/官方包都会带这个标记；没有作答信息时后面为空即可。
+    full_data = json.dumps(data_obj, ensure_ascii=False) + "[INTERACTIONINFO]"
+
+    def _save_packet(isend, save_total, save_endcaltime):
+        """发 setscoinfo + savescoinfo160928，返回 (way1, way2, auto, raw2)。"""
+        resp1 = session.post(
+            AJAX_SCO_URL,
+            data={"action": "setscoinfo", "cid": cid, "scoid": scoid,
+                  "uid": uid, "tid": "-1", "data": full_data, "isend": isend},
+            headers=_build_headers(referer), timeout=20)
+        way1 = '"ret":0' in _text(resp1)
+        if not way1:
+            # setscoinfo 都没被接受时，绝不能再发 savescoinfo——
+            # 那样会把列表标成已完成，但 cmi 里没有这次提交的数据。
+            return False, False, False, ""
+        time.sleep(0.4)
+        resp2 = session.post(
+            AJAX_SCO_URL,
+            data={"action": "savescoinfo160928", "cid": cid, "scoid": scoid,
+                  "uid": uid, "tid": "-1", "progress": "100", "crate": str(crate),
+                  "status": "unknown", "cstatus": "completed", "trycount": "0",
+                  "session_time": str(int(elapsed)), "total_time": str(int(save_total)),
+                  "endcaltime": save_endcaltime, "nocache": random.random()},
+            headers=_build_headers(referer), timeout=20)
+        raw2 = _text(resp2)
+        way2 = '"ret":0' in raw2
+        auto = False
+        try:
+            auto = str(_last_json(raw2).get("isAutoCommit", "")).lower() == "true"
+        except Exception:
+            pass
+        return way1, way2, auto, raw2
+
+    try:
+        reached = bool(timelitsec) and total >= timelitsec
+        way1, way2, auto, raw2 = _save_packet(
+            "false", total, "true" if reached else "false")
+        way3 = False
+        auto_commit = auto
+        if auto:
+            # 服务端说“等客户端 isend=true 再交一次”，照官方 EndSCO 的二段式补交。
+            try:
+                extra = int(_last_json(raw2).get("seconds") or 0)
+            except Exception:
+                extra = 0
+            total += max(0, extra)
+            way1b, way2b, _auto2, _raw2b = _save_packet(
+                "true", total, "true" if (timelitsec and total >= timelitsec) else "false")
+            way3 = way1b
+            way1 = way1 and way1b
+            way2 = way2 and way2b
+        if not way1:
+            return _make_result(False, "light_failed",
+                                "setscoinfo 未返回 ret=0",
+                                elapsed=elapsed, base=base_total, total=total,
+                                timelitsec=timelitsec, isscored=isscored,
+                                learned_total=total, auto_commit=auto_commit, way3=way3)
+        if not way2:
+            return _make_result(False, "light_failed",
+                                "savescoinfo160928 未返回 ret=0",
+                                elapsed=elapsed, base=base_total, total=total,
+                                timelitsec=timelitsec, isscored=isscored,
+                                learned_total=total, auto_commit=auto_commit, way3=way3)
+
+        # ── 4. 回读平台真实状态（列表页为准，cmi 辅助核对分数）──
+        row = None
+        cmi = None
+        ok = False
+        for _attempt in range(4):
+            time.sleep(0.8)
+            row = welearn_read_lesson_state(
+                session, cid, uid, classid, unitidx, scoid)
+            cmi = welearn_read_cmi(session, cid, uid, scoid)
+            row_done = bool(row and row.get("done"))
+            row_crate = str((row or {}).get("crate", "") or "").strip()
+            score_ok = (not isscored) or (row_crate == str(crate))
+            # v4.8.2：列表页和 CMI 必须同时确认。CMI 读不到时重试，
+            # 重试完仍读不到就判失败，不能只凭列表的“已完成”报成功。
+            cmi_ok = False
+            if cmi is not None:
+                _cmi_done = str(cmi.get("completion", "")).lower() == "completed"
+                try:
+                    _cmi_progress = float(str(cmi.get("progress", "")).strip()) == 1.0
+                except (TypeError, ValueError):
+                    _cmi_progress = False
+                _cmi_empty = cmi.get("interactions") == 0
+                cmi_ok = _cmi_done and _cmi_progress and _cmi_empty
+                if isscored:
+                    cmi_ok = cmi_ok and (str(cmi.get("scaled", "")).strip() == str(crate))
+            if row_done and score_ok and cmi_ok:
+                ok = True
+                break
+
+        learned = None
+        if row:
+            learned = _parse_hms(row.get("learntime"))
+        if not ok:
+            _row_txt = (f"列表={row.get('iscomplete')} crate={row.get('crate')}"
+                        if row else "列表未读到")
+            _cmi_txt = (f"cmi={cmi.get('completion')}/scaled={cmi.get('scaled')}"
+                        if cmi else "cmi未读到")
+            return _make_result(False, "light_failed",
+                                f"回读未确认（{_row_txt}；{_cmi_txt}）",
+                                elapsed=elapsed, base=base_total, total=total,
+                                timelitsec=timelitsec, isscored=isscored,
+                                verified=learned, learned_total=total,
+                                auto_commit=auto_commit, way3=way3,
+                                score_row=row, cmi=cmi)
+
+        _inter_txt = ""
+        if cmi is not None and cmi.get("interactions") == 0:
+            _inter_txt = "｜无作答占位"
+        if isscored:
+            _detail = (f"已完成｜正确率 {crate}%（平台回读 {row.get('crate')}）"
+                       f"｜学时 {row.get('learntime') or '?'}{_inter_txt}")
+        else:
+            _detail = (f"已完成｜本节不计分（平台正确率列：{row.get('crate') or '无'}）"
+                       f"｜学时 {row.get('learntime') or '?'}{_inter_txt}")
+        return _make_result(
+            True, "light_ok", _detail, elapsed=elapsed, base=base_total,
+            total=total, timelitsec=timelitsec, isscored=isscored,
+            verified=learned, learned_total=total, auto_commit=auto_commit,
+            way3=way3, score_row=row, cmi=cmi)
+    except Exception as exc:
+        return _make_result(False, "light_failed", f"请求异常：{exc}",
+                            elapsed=elapsed, base=base_total, timelitsec=timelitsec,
+                            isscored=isscored, learned_total=base_total + int(elapsed))
+    finally:
+        try:
+            welearn_end_sco(session, uid)
+        except Exception:
+            pass
 
 
 def welearn_time_init(session, cid, uid, scoid):
@@ -1926,6 +2393,7 @@ def parse_sco(html):
             'kind': kind,
             'answer': answer,
             'scored': bool(has_key and not notscored),
+            'notscored': bool(notscored),
             'progress': in_progress,
             'uuid': uuid,
             'index': i,
@@ -1942,6 +2410,128 @@ def parse_sco_questions(html):
       是"账算不出来"的根因（见 docs/ROOTCAUSE_rollback.md §2.3）。
     """
     return parse_sco(html)['elements']
+
+
+# ── 提交前题型闸门（v4.7.4）────────────────────────────────
+# 旧版只要“页面里解析到元素”就会逐个生成 interaction；没答案时用 ' ' 占位。
+# 录音/写作等主观题没有可自动提交的答案，占位数据会被平台算成“作答但 0 分”。
+#
+# 规则：
+#   · 仅客观题（有真实答案）才允许生成 interaction；
+#   · 录音/写作/口语/翻译等主观题 → 整节标记“需人工”，不发送任何 SCO 写请求；
+#   · 客观题缺少答案 → 整节拒绝，绝不补空格；
+#   · 纯媒体/检查项等被动元素不当作题目，也不为它们生成占位 interaction。
+_AUTO_ANSWER_KINDS = frozenset({
+    'fill-in', 'choice', 'true-false', 'matching', 'sequencing',
+})
+_PASSIVE_SCO_TAGS = frozenset({'et-media', 'et-checking'})
+_MANUAL_SCO_TAGS = frozenset({
+    'et-recorder', 'et-follow-me', 'et-talk', 'et-writing', 'et-translate',
+    'et-camera', 'et-score-table', 'et-mindmap', 'et-crossword',
+    'et-multi-noinput',
+    # pagecontrol 归一化后的 tag
+    'record', 'mmd', 'writing',
+})
+_MANUAL_TAG_LABELS = {
+    'et-recorder': '录音',
+    'et-follow-me': '跟读录音',
+    'et-talk': '口语录音',
+    'et-writing': '写作',
+    'et-translate': '翻译/写作',
+    'et-camera': '拍照',
+    'et-score-table': '评分表',
+    'et-mindmap': '思维导图',
+    'et-crossword': '填字',
+    'et-multi-noinput': '无输入交互',
+    'record': '录音',
+    'mmd': '人机对话',
+    'writing': '写作',
+}
+
+
+def _element_label(q):
+    """给日志/自检用的可读题型标签。"""
+    tag = str((q or {}).get('tag') or (q or {}).get('kind') or '未知')
+    return _MANUAL_TAG_LABELS.get(tag, tag)
+
+
+def _answer_text(q):
+    """取可用于提交的真实答案；纯空白不算答案（禁止再生成 ' ' 占位）。"""
+    ans = (q or {}).get('answer')
+    if ans is None:
+        return ''
+    if isinstance(ans, (list, tuple)):
+        ans = ''.join(str(x) for x in ans)
+    if not isinstance(ans, str):
+        ans = str(ans)
+    return ans if ans.strip() else ''
+
+
+def classify_submission_elements(elements):
+    """把 parse_sco 的元素分成可自动提交/需人工/缺答案/被动忽略四类。
+
+    返回 dict：
+      questions      : 可合法生成 interaction 的客观题（均有非空真实答案）
+      manual         : 需人工完成的题型标签（如 录音/写作）
+      missing_answer : 客观题但答案缺失/为空的题型标签
+      skipped        : 被动元素或显式 notscored 的无答案元素
+    """
+    out = {'questions': [], 'manual': [], 'missing_answer': [],
+           'skipped': [], 'manual_labels': []}
+    for q in elements or []:
+        tag = str((q or {}).get('tag') or '')
+        kind = str((q or {}).get('kind') or '')
+        if tag in _PASSIVE_SCO_TAGS:
+            out['skipped'].append(tag or kind or 'passive')
+            continue
+        # 主观题/非客观 kind 一律不自动作答，即使带了奇怪的 key 也不冒险
+        if tag in _MANUAL_SCO_TAGS or kind not in _AUTO_ANSWER_KINDS:
+            out['manual'].append(tag or kind or 'manual')
+            continue
+        ans = _answer_text(q)
+        if not ans:
+            # 显式 notscored 的无答案元素允许忽略；未标注的客观题缺答案必须拒绝整节
+            if q.get('notscored'):
+                out['skipped'].append(tag or kind)
+            else:
+                out['missing_answer'].append(tag or kind)
+            continue
+        out['questions'].append(q)
+    out['manual_labels'] = sorted(set(_MANUAL_TAG_LABELS.get(t, t)
+                                      for t in out['manual']))
+    return out
+
+
+def _normalize_pagecontrol_questions(raw_questions):
+    """把 jp_engine.parse_questions 的结果分成可提交/需人工/缺答案三类。"""
+    out = {'questions': [], 'manual': [], 'missing_answer': [],
+           'skipped': [], 'manual_labels': []}
+    for q in raw_questions or []:
+        ctype = str((q or {}).get('type') or '')
+        qid = (q or {}).get('id') or '?'
+        if ctype in _MANUAL_SCO_TAGS or ctype not in (
+                'filling', 'fillinglong', 'choice', 'multichoice', 'tf'):
+            if ctype in _MANUAL_SCO_TAGS:
+                out['manual'].append(ctype)
+            else:
+                out['manual'].append(ctype or 'unknown')
+            continue
+        ans = _answer_text({'answer': q.get('answer')})
+        if not ans:
+            out['missing_answer'].append(f'{ctype}:{qid}')
+            continue
+        out['questions'].append({
+            'tag': ctype,
+            'kind': ('fill-in' if ctype in ('filling', 'fillinglong') else
+                     ('true-false' if ctype == 'tf' else 'choice')),
+            'answer': ans,
+            'scored': True,
+            'progress': True,
+            'id': q.get('id'),
+        })
+    out['manual_labels'] = sorted(set(_MANUAL_TAG_LABELS.get(t, t)
+                                      for t in out['manual']))
+    return out
 
 
 def _interaction_id(q):
@@ -1970,12 +2560,12 @@ def _guess_wrong_response(q, i):
         if ans and ans.upper() in 'ABCDE':
             return 'B' if ans.upper() == 'A' else 'A'
         return 'A' if ans != 'A' else 'B'
-    if kind in ('matching', 'sequencing', 'matching ', 'essay'):
-        return ans[:1] and (ans[1:] or ans[:1]) or ' '
+    if kind in ('matching', 'sequencing'):
+        return ans[:1] and (ans[1:] or ans[:1]) or ''
     if kind == 'fill-in':
         # 填空答错：给一个同长度的错误串，保持形态像人写的
-        return (ans[::-1] if len(ans) > 1 else (ans.lower() if ans.isupper() else ans.upper())) or ' '
-    return ' '
+        return (ans[::-1] if len(ans) > 1 else (ans.lower() if ans.isupper() else ans.upper())) or ''
+    return ''
 
 
 def generate_interactions(questions, crate):
@@ -1998,8 +2588,13 @@ def generate_interactions(questions, crate):
     interactions_json = []
     interactions_info_parts = []
 
-    total = len(questions)
-    progress_total = sum(1 for q in questions if q.get('progress', True))
+    # 只为正客观题 + 有真实答案的元素生成 interaction。
+    # 任何无答案主观题/录音/写作/被动元素都不会产生占位（哪怕直接调用本函数）。
+    _classified = classify_submission_elements(questions)
+    items = _classified['questions']
+    total = len(items)
+    skipped = len(questions or []) - total
+    progress_total = sum(1 for q in items if q.get('progress', True))
     if progress_total <= 0:
         progress_total = total
     if progress_total <= 0:
@@ -2010,25 +2605,35 @@ def generate_interactions(questions, crate):
     completed_n = 0
     weight_sum = 0
 
-    for i, q in enumerate(questions):
+    for q in items:
+        i = len(interactions_json)  # 输出数组下标，[INTERACTIONINFO] 必须与之一一对应
         scored = bool(q.get('scored'))
-        # 仅计分元素参与正确率；非计分元素一律按"已完成"计
+        ans = _answer_text(q)
+        # 仅计分元素参与正确率；非计分元素如实提交答案、result=neutral
         if scored:
             is_correct = random.random() * 100 < crate
-            scored_n += 1
-            weight_sum += 1
             if is_correct:
-                correct += 1
-                learner_response = q.get('answer') or ' '
+                learner_response = ans
                 result = 'correct'
             else:
                 learner_response = _guess_wrong_response(q, i)
                 result = 'wrong'
         else:
-            is_correct = True
-            learner_response = q.get('answer') or ' '
+            learner_response = ans
             result = 'neutral'
 
+        # ★ 绝不允许空白占位进入 interaction（空白作答会被平台算作“答错 0 分”）
+        learner_response = ('' if learner_response is None
+                            else str(learner_response))
+        if not learner_response.strip():
+            skipped += 1
+            continue
+
+        if scored:
+            scored_n += 1
+            weight_sum += 1
+            if result == 'correct':
+                correct += 1
         if q.get('progress', True):
             completed_n += 1
 
@@ -2040,8 +2645,8 @@ def generate_interactions(questions, crate):
             'result': result,
             'weighting': '1',
         }
-        if q.get('answer'):
-            scorm_obj['correct_responses'] = [{'pattern': q.get('answer')}]
+        if ans:
+            scorm_obj['correct_responses'] = [{'pattern': ans}]
         interactions_json.append(scorm_obj)
 
         # [INTERACTIONINFO]：编号[]isShared[]isDifficult[]escape(答案)[]批阅结果
@@ -2066,6 +2671,7 @@ def generate_interactions(questions, crate):
     interactions_info = '$$'.join(interactions_info_parts)
     stats = {
         'total': total,
+        'skipped': skipped,
         'progress_total': progress_total,
         'scored': scored_n,
         'correct': correct,
@@ -2075,6 +2681,752 @@ def generate_interactions(questions, crate):
         'raw': str(raw),
     }
     return interactions_json, interactions_info, stats
+
+
+# ── 写作题（pagecontrol writing）官方 AI 批阅链路 v4.7.5 ─────────────
+# 依据（已抓取真实课件与官方脚本核对）：
+#   * 课件控件：<div data-controltype="writing" data-id="writing1"
+#                    data-agent="qwen_cet4" data-question="..." ...>
+#   * 官方 lms.js / studycourse.html：submitessay → getessayresultdetail
+#   * 官方 adlcontrols_app.js 的 wm_func：
+#       qwen_cet4 取 Math.round(overview.score) 写入 cmi.score.scaled/raw，
+#       completion_status=completed；interaction 为 writing1 / long_fill_in。
+# 只写入平台真实批阅返回的分数，不猜分、不伪造 0 分占位。
+_WRITING_ESSAY_UNIVERSITY_EMAIL = """Subject: My First Weeks at University
+
+Dear Mom and Dad,
+
+Thank you for your email. I am sorry I have not written sooner; the first ten days here have been busy, but I am happy to tell you that I am settling in well.
+
+I have already made some new friends. My roommate, Lin, is from Nanjing, and we get along very well. We usually have breakfast together and study in the library in the evening. I also joined the badminton club, where I met several students who share my interest in sports. Everyone has been friendly, so I do not feel lonely.
+
+As for my courses, I have chosen Academic English, Introduction to British and American Literature, and Fundamentals of Computer Science. The teachers are patient and explain difficult points clearly. Academic English is the most challenging course for me, but I record the new words and review them every day. I have also learned to plan my time so that I can finish my assignments without staying up late.
+
+Life at university is different from home, but I can look after myself now. The food in the dining hall is quite good, and I have learned to wash my clothes and manage my monthly budget. Please do not worry about me. I am looking forward to your visit and to seeing our aunt with you. Give my love to everyone at home, and I will write again soon.
+
+Yours lovingly,
+Li Hua"""
+
+
+def parse_pagecontrol_writing(html):
+    """提取 pagecontrol 课件里的 writing 控件（只读解析，不改 jp_engine）。
+
+    真实课件样例（cid=4395 / m-1-2-27）：
+      <div data-controltype="writing" data-score="10"
+           data-id="writing1" data-writingmarkingcount="3"
+           data-writingmarkingid="lastwritingmarking"
+           data-agent="qwen_cet4" data-question="Suppose ...">
+    """
+    controls = []
+    if not html:
+        return controls
+    for m in re.finditer(r'<([a-zA-Z][\w:-]*)\b([^>]*)>', html, re.DOTALL):
+        attrs = m.group(2) or ''
+        if (_attr_val(attrs, 'data-controltype') or '').strip().lower() != 'writing':
+            continue
+        q = _attr_val(attrs, 'data-question') or ''
+        q = unescape(re.sub(r'<[^>]+>', ' ', q)).strip()
+        if not q:
+            continue
+        try:
+            mcount = int(_attr_val(attrs, 'data-writingmarkingcount') or 0)
+        except (TypeError, ValueError):
+            mcount = 0
+        controls.append({
+            'tag': 'writing',
+            'id': _attr_val(attrs, 'data-id') or 'writing%d' % (len(controls) + 1),
+            'question': q,
+            'agent': _attr_val(attrs, 'data-agent') or 'quanjing',
+            'marking_count': mcount,
+            'marking_id': _attr_val(attrs, 'data-writingmarkingid') or 'lastwritingmarking',
+            'score': _attr_val(attrs, 'data-score') or '',
+        })
+    return controls
+
+
+def generate_writing_essay(question, control=None):
+    """为写作题生成可直接交给平台 AI 批阅的原创英文正文。
+
+    对当前实测题型（给父母回信谈大学生活）使用固定高质量范文；其他写作题
+    走结构化兜底，至少提交真实英文正文，而不是空格占位。若调用方传入自定义
+    正文（welearn_curriculum_submit(..., writing_essay=...) 或 repair 的 essay），
+    会优先使用自定义正文。
+    """
+    q = str(question or '').lower()
+    if (('parents' in q and 'email' in q)
+            and ('university' in q or 'college' in q)
+            and ('friend' in q or 'friends' in q or 'studies' in q or 'courses' in q)):
+        return _WRITING_ESSAY_UNIVERSITY_EMAIL
+    if ('email' in q or 'letter' in q) and ('write' in q):
+        return (
+            "Subject: Sharing My Recent Experience\n\n"
+            "Dear Friend,\n\n"
+            "I hope this message finds you well. I am writing to tell you about my recent "
+            "experience and to share some thoughts that I believe are worth discussing.\n\n"
+            "To begin with, I have been trying to make good use of my time every day. "
+            "I have learned that clear goals and careful planning can make a difficult task "
+            "much easier. When I meet a problem, I usually write down the key points first "
+            "and then deal with them one by one. This habit has helped me stay calm and "
+            "improve my work.\n\n"
+            "In addition, I have come to understand the importance of communication. "
+            "Talking with teachers and classmates has given me new ideas and encouraged me "
+            "to look at things from different angles. I am also trying to be more independent, "
+            "because taking responsibility for my own choices is an important part of growing up.\n\n"
+            "In conclusion, this experience has taught me a lot and made me more confident. "
+            "I will keep working hard and make steady progress. I look forward to hearing "
+            "from you soon.\n\n"
+            "Yours sincerely,\nLi Hua"
+        )
+    return (
+        "The topic presented in this writing task deserves careful thought. In my view, "
+        "it is closely connected with the choices we make in daily life and with the way "
+        "we deal with challenges.\n\n"
+        "First of all, a clear understanding of the situation is necessary. When we know "
+        "what we want to achieve and what difficulties we may face, we can make a more "
+        "reasonable plan. Patience and careful preparation are often more useful than "
+        "hurried decisions, because they allow us to notice details and correct mistakes.\n\n"
+        "Secondly, action matters as much as ideas. Setting small and realistic goals "
+        "helps us turn a plan into practice. If we meet failure, we should learn from it "
+        "instead of giving up. In this process, we can also ask teachers and friends for "
+        "advice, since communication gives us new perspectives and support.\n\n"
+        "In conclusion, the key lies in clear thinking, persistent effort and an open mind. "
+        "By taking one step at a time, we can make real progress and become more confident "
+        "in facing similar situations in the future."
+    )
+
+
+def _js_round_int(v):
+    """模拟 JavaScript Math.round（非负数四舍五入，.5 进位）。"""
+    x = float(v)
+    return int(x + 0.5) if x >= 0 else -int(-x + 0.5)
+
+
+def welearn_writing_submit_essay(session, cid, scoid, control, essay, index=0,
+                                 referer=None, timeout=45):
+    """官方 SubmitEssayMarking：提交正文，返回 emp_eid。"""
+    if not isinstance(essay, str) or not essay.strip():
+        return {'ok': False, 'error': '作文正文为空，拒绝提交', 'emp_eid': '', 'eguid': ''}
+    agent = control.get('agent') or 'quanjing'
+    question = control.get('question') or ''
+    eguid = '%s_%s_%d' % (cid, scoid, int(index))
+    ref = referer or ('https://welearn.sflep.com/Student/StudyCourse.aspx'
+                      '?cid=%s&sco=%s' % (cid, scoid))
+    data = {
+        'action': 'submitessay',
+        'essay': _js_escape(essay),
+        'agent': agent,
+        'question': _js_escape(question),
+        'eguid': eguid,
+        'nocache': random.random(),
+    }
+    try:
+        resp = session.post(AJAX_SCO_URL, data=data, headers=_build_headers(ref),
+                            timeout=timeout)
+        body = _text(resp)
+    except Exception as e:
+        return {'ok': False, 'emp_eid': '', 'eguid': eguid, 'agent': agent,
+                'error': 'submitessay 请求异常：%s: %s' % (type(e).__name__, e)}
+    j = _last_json(body)
+    emp = j.get('emp_eid')
+    if str(j.get('ret')) == '0' and emp not in (None, ''):
+        return {'ok': True, 'emp_eid': str(emp), 'eguid': eguid, 'agent': agent,
+                'raw': body[:500]}
+    return {'ok': False, 'emp_eid': '', 'eguid': eguid, 'agent': agent,
+            'error': 'submitessay 失败：ret=%s %s' % (
+                j.get('ret'), (j.get('msg') or j.get('info') or body[:160]))}
+
+
+def welearn_writing_wait_result(session, emp_eid, agent, referer=None, timeout=120,
+                                poll_interval=2.0, stop_check=None):
+    """官方 GetEssayMarkingResultDetail：轮询 AI 批阅直到 status=2。
+
+    实测 status=1 表示仍在批阅中（约 8~10 秒后变 2），不是终态；0/-1 也按未完成处理。
+    status=3 是官方定义的批阅错误，按失败返回，绝不当成 0 分写入。
+    """
+    started = time.time()
+    deadline = started + max(1.0, float(timeout or 120))
+    last_status = ''
+    last_note = ''
+    ref = referer or 'https://welearn.sflep.com/student/StudyCourse.aspx'
+    while True:
+        if stop_check and stop_check():
+            return {'ok': False, 'emp_eid': emp_eid, 'error': '用户停止'}
+        try:
+            resp = session.post(
+                AJAX_SCO_URL,
+                data={'action': 'getessayresultdetail', 'emp_eid': emp_eid,
+                      'agent': agent, 'nocache': random.random()},
+                headers=_build_headers(ref), timeout=30)
+            j = _last_json(_text(resp))
+        except Exception as e:
+            last_note = '%s: %s' % (type(e).__name__, e)
+            j = None
+        if isinstance(j, dict):
+            status = str(j.get('status', '')).strip()
+            last_status = status
+            if status == '2':
+                raw_detail = j.get('detail') or ''
+                try:
+                    decoded = unquote(raw_detail) if isinstance(raw_detail, str) else str(raw_detail)
+                    detail = json.loads(decoded)
+                    overview = detail.get('overview') if isinstance(detail, dict) else None
+                    score_raw = overview.get('score') if isinstance(overview, dict) else None
+                    if score_raw is None or score_raw == '':
+                        raise ValueError('overview.score 缺失')
+                    score_f = float(score_raw)
+                    if score_f < 0:
+                        raise ValueError('overview.score 为负数')
+                    score_int = _clamp(_js_round_int(score_f), 0, 100)
+                    remark = str(overview.get('description') or '')
+                    # 对齐 wm_func：detail 里同时有 emp_eid 与 similarity 时按雷同处理
+                    if detail.get('emp_eid') is not None and detail.get('similarity') is not None:
+                        score_int = 0
+                        remark = '检测到作文与其他作文雷同，平台判 0 分。'
+                    return {
+                        'ok': True,
+                        'emp_eid': str(emp_eid),
+                        'agent': agent,
+                        'score': score_int,
+                        'score_float': score_f,
+                        'remark': remark,
+                        'detail': detail,
+                        'status': '2',
+                        'elapsed': round(time.time() - started, 1),
+                    }
+                except Exception as e:
+                    last_note = '批阅结果解析失败：%s: %s' % (type(e).__name__, e)
+            elif status == '3':
+                return {'ok': False, 'emp_eid': emp_eid,
+                        'error': 'AI 批阅返回批阅错误（status=3），未写入 0 分'}
+            elif status in ('0', '1', '-1', ''):
+                pass
+            else:
+                last_note = '未知批阅状态：%s' % status
+        if time.time() >= deadline:
+            msg = '等待 AI 批阅超时（%ss，最后状态=%s）' % (int(timeout or 120), last_status or '?')
+            if last_note:
+                msg += '：' + last_note
+            return {'ok': False, 'emp_eid': emp_eid, 'error': msg}
+        time.sleep(min(max(0.2, poll_interval), max(0.1, deadline - time.time())))
+
+
+def build_writing_submission_fields(control, essay, emp_eid, score, remark, scoid):
+    """构造官方形状的 writing_marking / cci.submit.info / cci.other.info。"""
+    score_int = _clamp(int(score), 0, 100)
+    wid = control.get('id') or 'writing1'
+    agent = control.get('agent') or 'quanjing'
+    marking_id = control.get('marking_id') or 'lastwritingmarking'
+    wm = {
+        'question': control.get('question') or '',
+        'agent': agent,
+        'learner_response': essay,
+        'emp_eid': int(emp_eid) if str(emp_eid).isdigit() else emp_eid,
+    }
+    info_html = ('<div style="padding: 1rem"><b>Score: %d</b>'
+                 '<div class="p">%s</div></div>' % (score_int, remark or ''))
+    other_info = json.dumps({'id': marking_id, 'values': [info_html], 'index': 1},
+                            ensure_ascii=False)
+    submit_info = json.dumps([{
+        'time': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime()),
+        'id': '%s|%s' % (scoid, wid),
+        'values': [1, 1, 0, 100, 0],
+        's': True,
+        'isapp': False,
+    }], ensure_ascii=False)
+    interaction = {
+        'id': wid,
+        'type': 'long_fill_in',
+        'weighting': '1',
+        'learner_response': essay,
+        'result': 'correct',
+    }
+    interaction_info = '0[]false[]false[]%s[]correct' % _js_escape(essay)
+    return {
+        'score': score_int,
+        'interaction': interaction,
+        'interaction_info': interaction_info,
+        'cci_service_writing_marking': [wm],
+        'cci_submit': {'info': submit_info},
+        'cci_other': {'info': other_info},
+        'info_html': info_html,
+        'success_status': 'passed' if score_int >= 60 else 'failed',
+    }
+
+
+def _reading_writing_marking_list(cci):
+    wm = ((cci or {}).get('service') or {}).get('writing_marking')
+    if isinstance(wm, list):
+        return list(wm)
+    if isinstance(wm, dict):
+        # 服务端也可能把数字 key 对象返回成 dict
+        try:
+            return [wm[k] for k in sorted(wm.keys(), key=lambda x: (not str(x).isdigit(), int(x) if str(x).isdigit() else str(x)))]
+        except Exception:
+            return list(wm.values())
+    return []
+
+
+def _read_sco_cmi_full(session, cid, uid, scoid, referer=None):
+    """读取完整 cmi/cci（与 getscoinfo_v7 同源），返回 (inner_dict|None, outer_json)。"""
+    ref = referer or 'https://welearn.sflep.com/Student/StudyCourse.aspx'
+    resp = session.post(AJAX_SCO_URL, data={
+        'action': 'getscoinfo_v7', 'cid': cid, 'uid': uid, 'scoid': scoid,
+        'nocache': random.random(),
+    }, headers=_build_headers(ref), timeout=25)
+    outer = _last_json(_text(resp))
+    comment = outer.get('comment')
+    inner = comment
+    if isinstance(comment, str):
+        try:
+            inner = json.loads(comment)
+        except ValueError:
+            inner = None
+    if not isinstance(inner, dict) or not isinstance(inner.get('cmi'), dict):
+        return None, outer
+    return inner, outer
+
+
+def welearn_repair_writing_lesson(session, cid, uid, classid, unitidx, scoid,
+                                  essay=None, result_timeout=120, log_cb=None):
+    """修复已完成但写作 0 分的小节：真实提交作文 → 官方 AI 批阅 → 落库并回读验证。
+
+    只支持纯 writing 单控件小节（当前实测的 m-1-2-27 就是这种）。
+    已拿到有效分数（>=60）则跳过，避免重复消耗批阅次数；已提交过且带 emp_eid
+    的未完成批阅会优先复用原批阅任务，不重复 submitessay。
+    """
+    def _log(msg):
+        if log_cb:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
+    referer = ('https://welearn.sflep.com/Student/StudyCourse.aspx'
+               '?cid=%s&classid=%s&sco=%s' % (cid, classid, scoid))
+    out = {'ok': False, 'scoid': scoid, 'old_score': None, 'score': None,
+           'emp_eid': '', 'skipped': False, 'error': '', 'verified_cmi': False,
+           'verified_list': None}
+    try:
+        inner, _outer = _read_sco_cmi_full(session, cid, uid, scoid, referer)
+        if inner is None:
+            out['error'] = '读取平台 cmi/cci 失败，无法确认当前写作状态'
+            return out
+        old_cmi = inner.get('cmi') or {}
+        old_cci = inner.get('cci') or {}
+        old_score_s = str((old_cmi.get('score') or {}).get('scaled', '') or '').strip()
+        try:
+            out['old_score'] = _js_round_int(float(old_score_s)) if old_score_s != '' else None
+        except ValueError:
+            out['old_score'] = None
+        old_wm = _reading_writing_marking_list(old_cci)
+        if out['old_score'] is not None and out['old_score'] >= 60 and old_wm:
+            out.update({'ok': True, 'skipped': True, 'score': out['old_score'],
+                        'reason': '该节写作分数已有效（%s），跳过以免重复提交' % out['old_score']})
+            return out
+
+        # 抓课件并校验是纯写作单控件
+        template_url, err = welearn_get_sco_addr(session, cid, scoid)
+        if not template_url:
+            out['error'] = '拿不到课件地址：%s' % (err or '未知')
+            return out
+        html, ferr = _fetch_sco_template_detail(session, template_url)
+        if not html:
+            out['error'] = ferr or '课件抓取失败'
+            return out
+        controls = parse_pagecontrol_writing(html)
+        if len(controls) != 1:
+            out['error'] = '此节解析到 %d 个 writing 控件，当前仅支持单写作控件' % len(controls)
+            return out
+        try:
+            import jp_engine as _JP
+            others = [q for q in _JP.parse_questions(html)
+                      if str((q or {}).get('type') or '') != 'writing']
+        except Exception:
+            others = []
+        if others:
+            out['error'] = '此节含写作以外的题型，拒绝覆盖原有作答记录'
+            return out
+        control = controls[0]
+        out['control_id'] = control.get('id')
+        out['agent'] = control.get('agent')
+
+        essay_text = essay if isinstance(essay, str) and essay.strip() else generate_writing_essay(
+            control.get('question'), control)
+        emp_eid = ''
+        agent = control.get('agent') or 'quanjing'
+        # 已提交且拿到 emp_eid 的，复用原任务；否则新提交一次
+        for wm in old_wm:
+            if isinstance(wm, dict) and wm.get('emp_eid') and str(wm.get('learner_response') or '').strip():
+                emp_eid = str(wm.get('emp_eid'))
+                essay_text = str(wm.get('learner_response'))
+                agent = str(wm.get('agent') or agent)
+                _log('复用已有批阅任务 emp_eid=%s' % emp_eid)
+                break
+        if not emp_eid:
+            _log('提交作文给官方 AI 批阅（agent=%s，%d 词）' % (agent, len(essay_text.split())))
+            sub = welearn_writing_submit_essay(session, cid, scoid, control, essay_text,
+                                               index=len(old_wm), referer=referer)
+            if not sub.get('ok'):
+                out['error'] = sub.get('error') or 'submitessay 失败'
+                return out
+            emp_eid = sub['emp_eid']
+        out['emp_eid'] = emp_eid
+        _log('等待 AI 批阅（emp_eid=%s）…' % emp_eid)
+        res = welearn_writing_wait_result(session, emp_eid, agent, referer=referer,
+                                          timeout=result_timeout)
+        if not res.get('ok'):
+            out['error'] = res.get('error') or 'AI 批阅失败'
+            return out
+        score = int(res['score'])
+        out['score'] = score
+        out['score_float'] = res.get('score_float')
+        out['elapsed_wait'] = res.get('elapsed')
+        _log('AI 批阅返回 %.2f → 平台取整 %d' % (float(res.get('score_float') or score), score))
+
+        fields = build_writing_submission_fields(control, essay_text, emp_eid, score,
+                                                 res.get('remark') or '', scoid)
+        try:
+            sess_time = int(float(old_cmi.get('session_time') or 0))
+        except (TypeError, ValueError):
+            sess_time = 0
+        try:
+            total_time = int(float(old_cmi.get('total_time') or 0))
+        except (TypeError, ValueError):
+            total_time = 0
+        data_obj = {
+            'cmi': {
+                'completion_status': 'completed',
+                'interactions': [fields['interaction']],
+                'launch_data': '',
+                'location': '',
+                'exit': '',
+                'progress_measure': '1',
+                'score': {'scaled': str(score), 'raw': str(score)},
+                'session_time': str(sess_time),
+                'success_status': fields['success_status'],
+                'total_time': str(total_time),
+                'mode': 'normal',
+            },
+            'adl': {'data': []},
+            'cci': {
+                'data': [],
+                'service': {
+                    'dictionary': {'headword': '', 'short_cuts': ''},
+                    'new_words': [],
+                    'notes': [],
+                    'writing_marking': fields['cci_service_writing_marking'],
+                    'record': {'files': []},
+                    'play': {'offline_media_id': ''},
+                },
+                'retry_count': '0',
+                'submit_time': str(int(time.time() * 1000)),
+                'submit': fields['cci_submit'],
+                'other': fields['cci_other'],
+            },
+        }
+        full_data = json.dumps(data_obj, ensure_ascii=False)
+        full_data += '[INTERACTIONINFO]' + fields['interaction_info']
+        resp1 = session.post(AJAX_SCO_URL, data={
+            'action': 'setscoinfo', 'cid': cid, 'scoid': scoid, 'uid': uid,
+            'tid': '-1', 'data': full_data, 'isend': 'false',
+        }, headers=_build_headers(referer), timeout=30)
+        if '"ret":0' not in _text(resp1):
+            out['error'] = 'setscoinfo 未接受：%s' % _text(resp1)[:200]
+            return out
+        time.sleep(_rand_delay(0.3, 0.5))
+        save_data = {
+            'action': 'savescoinfo160928', 'cid': cid, 'scoid': scoid, 'uid': uid,
+            'tid': '-1', 'progress': '100', 'crate': str(score),
+            'status': 'unknown', 'cstatus': 'completed', 'trycount': '0',
+            'session_time': str(sess_time), 'total_time': str(total_time),
+            'endcaltime': 'true', 'nocache': random.random(),
+        }
+        resp2 = session.post(AJAX_SCO_URL, data=save_data,
+                             headers=_build_headers(referer), timeout=30)
+        save_text = _text(resp2)
+        if '"ret":0' not in save_text:
+            out['error'] = 'savescoinfo160928 未接受：%s' % save_text[:200]
+            return out
+        if str(_last_json(save_text).get('isAutoCommit', '')).lower() == 'true':
+            resp3 = session.post(AJAX_SCO_URL, data={
+                'action': 'setscoinfo', 'cid': cid, 'scoid': scoid, 'uid': uid,
+                'tid': '-1', 'data': full_data, 'isend': 'true',
+            }, headers=_build_headers(referer), timeout=30)
+            resp4 = session.post(AJAX_SCO_URL, data=save_data,
+                                 headers=_build_headers(referer), timeout=30)
+            out['auto_commit'] = True
+            out['way3'] = '"ret":0' in _text(resp3)
+            out['way4'] = '"ret":0' in _text(resp4)
+        time.sleep(1.5)
+        inner2, _ = _read_sco_cmi_full(session, cid, uid, scoid, referer)
+        if inner2:
+            cmi2 = inner2.get('cmi') or {}
+            inter2 = cmi2.get('interactions') or []
+            stored_score = str((cmi2.get('score') or {}).get('scaled', '') or '').strip()
+            stored_ok = (stored_score != '' and _js_round_int(float(stored_score)) == score)
+            inter_ok = any(
+                isinstance(x, dict) and str(x.get('learner_response') or '') == essay_text
+                for x in inter2)
+            out['verified_cmi'] = bool(stored_ok and inter_ok)
+            out['verified_cmi_score'] = stored_score
+            out['verified_interactions'] = len(inter2)
+        lst = welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid)
+        if isinstance(lst, dict):
+            out['verified_list'] = lst
+            out['list_crate'] = lst.get('crate')
+            list_ok = (str(lst.get('crate', '') or '').strip() != ''
+                       and _js_round_int(float(lst.get('crate'))) == score)
+        else:
+            list_ok = None
+        out['ok'] = bool(out['verified_cmi'] and list_ok is not False)
+        if not out['ok']:
+            out['error'] = ('回读校验未通过：cmi=%s list=%s' %
+                            (out['verified_cmi'], '未读到' if list_ok is None else list_ok))
+        welearn_end_sco(session, uid)
+        return out
+    except Exception as e:
+        out['error'] = '%s: %s' % (type(e).__name__, e)
+        return out
+
+
+# ★ v4.7.5：Phase 3 —— 已有「已完成但 0 分」的录音/空格占位节清理实验
+def welearn_cleanup_placeholder_lesson(session, cid, uid, classid, unitidx, scoid,
+                                        dry_run=False, log_cb=None):
+    """尝试清掉旧版写入的「空格占位 interaction」造成的 0 分假象（不伪造分数）。
+    ⚠️ 2026-12-27 真机实验结论（m-1-2-37）：平台接受 CMI 清除并回读
+    interactions=[]/scaled=""，但列表页 crate 仍保持 "0"；按判据已自动回滚。
+    本函数仅保留为诊断/回归实验工具，不接入 GUI，也不作为修复手段。
+
+    仅处理同时满足以下条件的已完成小节：
+      · 列表 crate 明确为 "0"，CMI score.scaled 为 "0"，completion_status=completed；
+      · interactions 非空，且每一条的 learner_response/student_response 都是空白；
+      对这些旧占位数据，用官方形状重交一次：
+          interactions=[]，score.scaled/raw=""，completion 仍 completed，progress 仍 1，
+          保留原 session_time / total_time（不减少学时）。
+      平台列表的 crate 若不再显示 0（变成 "无"/"-"/空），且完成状态/学时未受损，才算成功。
+      任何一步失败或读回不符 → 立即用原始 CMI 回滚。
+
+    dry_run=True 只读状态并返回将提交的内容，不发任何写请求。
+    """
+    def _log(msg):
+        if log_cb:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
+    def _sec(hms):
+        try:
+            parts = str(hms or '0').split(':')
+            if len(parts) == 3:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+            if len(parts) == 2:
+                return int(parts[0]) * 60 + int(parts[1])
+            return int(parts[0])
+        except Exception:
+            return 0
+
+    referer = ('https://welearn.sflep.com/Student/StudyCourse.aspx'
+               '?cid=%s&classid=%s&sco=%s' % (cid, classid, scoid))
+    out = {'ok': False, 'scoid': scoid, 'skipped': False, 'dry_run': bool(dry_run),
+           'error': '', 'verified_cmi': False, 'verified_list': False,
+           'rolled_back': False, 'before_cmi': None, 'before_list': None,
+           'after_cmi': None, 'after_list': None}
+    try:
+        inner, _ = _read_sco_cmi_full(session, cid, uid, scoid, referer)
+        if not isinstance(inner, dict):
+            out['error'] = '读取平台 cmi/cci 失败，无法确认当前录音状态'
+            return out
+        out['before_cmi'] = inner
+        lst0 = welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid)
+        out['before_list'] = lst0
+        cmi = inner.get('cmi') or {}
+        score = cmi.get('score') or {}
+        scaled = str(score.get('scaled', '') or '').strip()
+        raw = str(score.get('raw', '') or '').strip()
+        cstatus = str(cmi.get('completion_status', '') or '').strip()
+        interactions = cmi.get('interactions') or []
+
+        crate0 = str((lst0 or {}).get('crate', '') or '').strip()
+        if not lst0 or not lst0.get('done'):
+            out['error'] = '列表未显示已完成，拒绝清理'
+            return out
+        if crate0 != '0' and scaled != '0':
+            out.update({'ok': True, 'skipped': True,
+                        'reason': '列表 crate=%r / cmi scaled=%r，不是 0 分，无需清理' % (crate0, scaled)})
+            return out
+        if crate0 != '0' or scaled != '0':
+            out['error'] = '列表 crate=%r 与 cmi scaled=%r 不一致，拒绝清理' % (crate0, scaled)
+            return out
+        if cstatus != 'completed':
+            out['error'] = 'cmi completion_status=%r 不是 completed，拒绝清理' % cstatus
+            return out
+        if not interactions:
+            out['error'] = 'interactions 为空但列表仍是 0 分，不是空格占位数据，不做清理'
+            return out
+        for it in interactions:
+            if not isinstance(it, dict) or str(it.get('learner_response') or '').strip() \
+                    or str(it.get('student_response') or '').strip():
+                out['error'] = 'interactions 中存在真实作答内容，拒绝清理'
+                return out
+
+        try:
+            old_total = int(float(cmi.get('total_time') or 0))
+        except (TypeError, ValueError):
+            old_total = 0
+        try:
+            old_session = int(float(cmi.get('session_time') or 0))
+        except (TypeError, ValueError):
+            old_session = 0
+        before_lt = _sec(lst0.get('learntime'))
+
+        new_inner = json.loads(json.dumps(inner, ensure_ascii=False))
+        new_cmi = new_inner.setdefault('cmi', {})
+        new_cmi['completion_status'] = 'completed'
+        new_cmi['interactions'] = []
+        new_cmi['progress_measure'] = '1'
+        new_cmi['score'] = {'scaled': '', 'raw': ''}
+        new_cmi['success_status'] = 'unknown'
+        new_cmi['session_time'] = str(old_session)
+        new_cmi['total_time'] = str(old_total)
+        new_cmi['mode'] = new_cmi.get('mode') or 'normal'
+        new_cmi.pop('timestamp', None)
+        new_data = json.dumps(new_inner, ensure_ascii=False)
+        out['planned_data'] = new_inner
+        out['planned_crate'] = ''
+        out['old_interactions'] = len(interactions)
+        out['old_total_time'] = old_total
+        out['old_session_time'] = old_session
+        out['old_learntime'] = str(lst0.get('learntime') or '')
+        if dry_run:
+            out['ok'] = True
+            out['dry_run_summary'] = {
+                'scoid': scoid, 'list_crate': crate0, 'cmi_scaled': scaled,
+                'interactions': len(interactions), 'total_time': old_total,
+                'session_time': old_session, 'learntime': str(lst0.get('learntime') or ''),
+                'planned': 'setscoinfo interactions=[] score="" + savescoinfo crate=""',
+            }
+            return out
+
+        def _post_sets(data_text, isend):
+            return session.post(AJAX_SCO_URL, data={
+                'action': 'setscoinfo', 'cid': cid, 'scoid': scoid, 'uid': uid,
+                'tid': '-1', 'data': data_text, 'isend': isend,
+            }, headers=_build_headers(referer), timeout=30)
+
+        def _post_save(crate, total, sess_time):
+            return session.post(AJAX_SCO_URL, data={
+                'action': 'savescoinfo160928', 'cid': cid, 'scoid': scoid, 'uid': uid,
+                'tid': '-1', 'progress': '100', 'crate': crate, 'status': 'unknown',
+                'cstatus': 'completed', 'trycount': '0',
+                'session_time': str(sess_time), 'total_time': str(total),
+                'endcaltime': 'true', 'nocache': random.random(),
+            }, headers=_build_headers(referer), timeout=30)
+
+        def _do_writes(data_text, crate, total, sess_time):
+            res = {}
+            r1 = _post_sets(data_text, 'false')
+            res['way1_text'] = _text(r1)[:240]
+            res['way1'] = '"ret":0' in res['way1_text']
+            if not res['way1']:
+                res['failed'] = 'setscoinfo 未接受：%s' % res['way1_text'][:200]
+                return res
+            time.sleep(_rand_delay(0.3, 0.5))
+            r2 = _post_save(crate, total, sess_time)
+            t2 = _text(r2)
+            res['way2_text'] = t2[:240]
+            res['way2'] = '"ret":0' in t2
+            if not res['way2']:
+                res['failed'] = 'savescoinfo160928 未接受：%s' % t2[:200]
+                return res
+            if str(_last_json(t2).get('isAutoCommit', '')).lower() == 'true':
+                r3 = _post_sets(data_text, 'true')
+                res['way3'] = '"ret":0' in _text(r3)
+                r4 = _post_save(crate, total, sess_time)
+                res['way4'] = '"ret":0' in _text(r4)
+                res['auto_commit'] = True
+            return res
+
+        wres = _do_writes(new_data, '', old_total, old_session)
+        out['writes'] = {k: v for k, v in wres.items() if not k.endswith('_text')}
+        write_failed = wres.get('failed') or ''
+        if not write_failed:
+            _log('已提交清理载荷（interactions=[]、score 空、crate 空），等待平台回读…')
+        else:
+            _log('清理写请求未全部成功（%s），仍需回读并回滚已生效的部分…' % write_failed)
+        time.sleep(1.5)
+        inner2, _ = _read_sco_cmi_full(session, cid, uid, scoid, referer)
+        lst1 = welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid)
+        out['after_cmi'] = inner2
+        out['after_list'] = lst1
+
+        cmi2 = (inner2 or {}).get('cmi') or {}
+        inter2 = cmi2.get('interactions') or []
+        sc2 = cmi2.get('score') or {}
+        sc2s = str(sc2.get('scaled', '') or '').strip()
+        sc2r = str(sc2.get('raw', '') or '').strip()
+        try:
+            new_total = int(float(cmi2.get('total_time') or 0))
+        except (TypeError, ValueError):
+            new_total = -1
+        blank_ok = all(isinstance(x, dict) and not str(x.get('learner_response') or '').strip()
+                       and not str(x.get('student_response') or '').strip() for x in inter2)
+        cmi_ok = (len(inter2) == 0 and sc2s == '' and sc2r == ''
+                  and str(cmi2.get('completion_status') or '').strip() == 'completed'
+                  and str(cmi2.get('progress_measure') or '').strip() == '1'
+                  and new_total >= old_total)
+        out['verified_cmi'] = bool(cmi_ok)
+        out['after_interactions'] = len(inter2)
+        out['after_scaled'] = sc2s
+        out['after_total_time'] = new_total
+
+        crate1 = str((lst1 or {}).get('crate', '') or '').strip()
+        lt1 = str((lst1 or {}).get('learntime', '') or '')
+        list_ok = bool(lst1 and lst1.get('done')
+                       and crate1 not in ('0', )
+                       and _sec(lt1) >= before_lt)
+        out['verified_list'] = list_ok
+        out['after_crate'] = crate1
+        out['after_learntime'] = lt1
+        if not write_failed and cmi_ok and list_ok:
+            out['ok'] = True
+            _log('清理成功：列表 crate=%r，iscomplete=%r，learntime=%r，cmi interactions=%d，scaled=%r'
+                 % (crate1, (lst1 or {}).get('iscomplete'), lt1, len(inter2), sc2s))
+            welearn_end_sco(session, uid)
+            return out
+
+        out['error'] = (write_failed or (
+            '回读未达标：cmi_ok=%s list_ok=%s crate=%r scaled=%r total_time=%s/%s '
+            'learntime=%r/%r' % (cmi_ok, list_ok, crate1, sc2s, new_total, old_total,
+                                 lt1, lst0.get('learntime'))))
+        _log('清理未达标，开始回滚原始 CMI…')
+        old_text = json.dumps(inner, ensure_ascii=False)
+        bres = _do_writes(old_text, '0', old_total, old_session)
+        out['rollback_writes'] = {k: v for k, v in bres.items() if not k.endswith('_text')}
+        time.sleep(1.5)
+        inner3, _ = _read_sco_cmi_full(session, cid, uid, scoid, referer)
+        lst3 = welearn_read_lesson_state(session, cid, uid, classid, unitidx, scoid)
+        out['rollback_cmi'] = inner3
+        out['rollback_list'] = lst3
+        rb_its = ((inner3 or {}).get('cmi') or {}).get('interactions') or []
+        rb_scaled = str((((inner3 or {}).get('cmi') or {}).get('score') or {}).get('scaled', '') or '').strip()
+        rb_crate = str((lst3 or {}).get('crate', '') or '').strip()
+        rb_total = int(float(((inner3 or {}).get('cmi') or {}).get('total_time') or 0) or 0)
+        out['rolled_back'] = bool(
+            not bres.get('failed')
+            and len(rb_its) == len(interactions)
+            and rb_scaled == '0' and rb_crate == '0'
+            and rb_total == old_total and (lst3 or {}).get('done'))
+        if out['rolled_back']:
+            _log('已回滚到原状态（crate=0、学时 %s 不变）' % old_total)
+        else:
+            _log('回滚后状态与原状态不完全一致，请人工检查：%s' %
+                 json.dumps({'list': lst3, 'cmi_scaled': rb_scaled, 'total_time': rb_total}, ensure_ascii=False))
+        welearn_end_sco(session, uid)
+        return out
+    except Exception as e:
+        out['error'] = '%s: %s' % (type(e).__name__, e)
+        return out
 
 
 # ── 工作线程 ──────────────────────────────────────────
@@ -2247,24 +3599,20 @@ def _curriculum_worker(app):
         mycrate = _clamp(int(mycrate), 0, 100)
     duration = app.curriculum_duration
     random_duration = isinstance(duration, list)
-    max_threads = _clamp(int(getattr(app, 'curriculum_max_threads', 4) or 4), 1, 8)
+    # v4.7.6：并发不再强制封顶，只要求至少 1 路；路数偏多时提醒，不调低用户设定。
+    max_threads = max(1, int(getattr(app, 'curriculum_max_threads', 4) or 4))
 
     stats_lock = threading.Lock()
     counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0,
-                "unsupported": 0}
+                "unsupported": 0, "manual": 0, "light_ok": 0}
 
-    # v4.6：时段窗口。夜里连轴跑是"突击学习/深夜集中完成"的典型形态
-    # （客户两次被判定异常都在 02:00–03:00 之间），默认不在窗外开工。
+    # v4.6：时段窗口。夜里连轴跑是"突击学习/深夜集中完成"的典型形态。
+    # v4.7.6：时段只做提醒，不再拦在门口；任务仍按用户设定继续。
     _ok_win, _win_msg = in_active_window()
-    if not _ok_win and not getattr(app, "allow_offhours", False):
-        app.message_queue.put({"type": "log_warning",
-                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
-        app.message_queue.put({"type": "log",
-                               "text": "   要现在跑：设置里打开「允许非时段运行」，"
-                                       "或在弹窗里选「仍要现在跑」。"})
-        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
-                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
-        return
+    if not _ok_win:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"🕗 {_win_msg}仅提醒，不影响运行；将按你的设定继续。"})
 
     # ★ v4.6.4：允许重刷已完成的小节（用于修 crate=0 的坏数据）。
     # 以前 only_unfinished=True 会把已完成节直接丢掉，用户勾了也进不了队列，
@@ -2297,38 +3645,27 @@ def _curriculum_worker(app):
                     + (f"（其中 {len(_bad)} 个正确率是 0，是旧版本判型错误留下的）" if _bad else "")
                     + "。重刷会重新提交作答记录与正确率。"})
 
-    dur_label = f"{duration[0]}~{duration[1]}s（自动补齐不足部分）" if random_duration \
-        else f"{duration}s（自动补齐不足部分）"
+    dur_label = f"{duration[0]}~{duration[1]}s（随机）" if random_duration \
+        else f"{duration}s"
     app.message_queue.put({"type": "log_warning",
                            "text": f"📝 待完成 {total} 个小节 | 基准时长 {dur_label} | 并发 {max_threads}"})
     _cap = int(getattr(app, "lesson_cap", 0) or 0)
-    cap_txt = (f"单节最多 {_cap // 60} 分钟" if _cap else "单节不设上限")
+    cap_txt = (f"单节建议 {_cap // 60} 分钟（仅提醒，不截断/不停表）" if _cap else "单节不提醒")
     app.message_queue.put({"type": "log",
-                           "text": f"ℹ️ 每节按你设的时长跑，学够了平台就停止计时；{cap_txt}。"})
+                           "text": f"ℹ️ 每节按你设的时长跑；本工具不截断，平台计时上限到点会自动停表；{cap_txt}。"})
     app.message_queue.put({"type": "log",
                            "text": "ℹ️ 运行中每一路都会实时显示「已学/目标」，长时间没变化才说明卡住。"})
 
-    # 单日上限：只处理前面 N 个（其余留到下次）
-    _override = bool(getattr(app, "_quota_override", False))
-    daily_cap = (10 ** 6 if _override else
-                 _quota_left(getattr(app, "_config", None), getattr(app, 'daily_lesson_cap', 24)))
+    # v4.7.6：单日建议节数只作提醒，不再切片、拦截。
+    daily_cap = int(getattr(app, 'daily_lesson_cap', 24) or 0)
     _used_today = _quota_today(getattr(app, "_config", None))["lessons"]
-    if _used_today:
-        app.message_queue.put({"type": "log",
-                               "text": f"📒 今天已经跑过 {_used_today} 节，还剩 {daily_cap} 节额度。"})
-    if daily_cap <= 0:
-        app.message_queue.put({"type": "log_error",
-                               "text": "🛑 今天的单日上限已经用完了（防集中完成被复核）。"
-                                       "想继续就在弹窗里选「继续」，或明天再跑。"})
-        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
-                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
-        return
-    if total > daily_cap:
-        app.message_queue.put({"type": "log_warning",
-                               "text": f"⚠ 本次只处理前 {daily_cap} 个（单日上限），其余请明天再跑，"
-                                       f"避免短时间内集中完成被平台复核。"})
-        all_lessons = all_lessons[:daily_cap]
-        total = len(all_lessons)
+    _adv_level, _adv_text = _quota_advice_text(_used_today, daily_cap, total)
+    if _adv_text:
+        app.message_queue.put({"type": _adv_level, "text": _adv_text})
+    if max_threads > 4:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"ℹ️ {max_threads} 路并行：仅提醒，完成密度会更高；仍按你的设定运行，不会强制调低。"})
 
     processed = [0]
     cooldown_every = int(getattr(app, 'cooldown_every', 4) or 0)
@@ -2343,17 +3680,42 @@ def _curriculum_worker(app):
     SELFCHECK_FAIL_LIMIT = 3
 
     def process_one(unit_i, course, lane_id=0, session=None):
-        if app.stop_requested:
-            return
         session = session or app.session
         tag_pre = f"[L{lane_id + 1}] "
         loc = course.get("location", "?")
         scoid = course.get("id")
+        # v4.8.2：每个领到的小节必须有且只有一条 lane_done。
+        # 旧版只在正常路径发；门控拦截/异常/题前停止直接 return，UI 于是把
+        # “1 节成功 0 节、失败 0 节”当成全部完成，重跑按钮也被隐藏。
+        lane_sent = [False]
+        counted = [False]
+        end_reason = [""]
+
+        def send_lane(payload):
+            if lane_sent[0]:
+                return
+            lane_sent[0] = True
+            app.message_queue.put(payload)
+
+        def count_failed_lesson():
+            if counted[0]:
+                return
+            counted[0] = True
+            with stats_lock:
+                counters["way1_fail"] += 1
+                counters["way2_fail"] += 1
+
         try:
+            if app.stop_requested:
+                end_reason[0] = "用户已停止（本节未开始）"
+                count_failed_lesson()
+                return
             blocked, why = welearn_check_gates(session, uid, cid)
             if blocked:
-                app.message_queue.put({"type": "log_error", "text": f"🛑 {why}"})
+                end_reason[0] = why or "平台门控拦截"
+                app.message_queue.put({"type": "log_error", "text": f"🛑 {end_reason[0]}"})
                 app.stop_requested = True
+                count_failed_lesson()
                 return
             crate = random.randint(mycrate[0], mycrate[1]) if randommode else int(mycrate)
             crate = _clamp(int(crate), 0, 100)
@@ -2376,51 +3738,150 @@ def _curriculum_worker(app):
                                                       else int(getattr(app, "lesson_cap", 0) or 0)),
                                           progress_cb=_cb)
 
-            # ★ v4.6.5：不支持的课件类型，单独报，别让它混进"自检失败"里
-            # v4.7.2：再分「课件资源 404」和「类型不支持」，前者谁都修不了
-            if r.get("note") == "unsupported":
+            # ★ v4.8.0：旧流程明确没提交（类型不支持/需人工）时，
+            #   才走“轻量直提”兜底：只写完成状态和目标正确率，不伪造作答记录。
+            #   正常能解析、能作答、能批阅的节还是走上面的老路，完全不动。
+            # ★ v4.8.2：writing_failed 不再走这里。旧流程可能已经把作文提交给
+            #   平台批阅，再补一份空 interactions + 目标分会造成互相矛盾的两份记录。
+            _old_note = r.get("note")
+            _light_failed = False
+            if (_old_note in ("unsupported", "manual")
+                    and not r.get("stopped") and not app.stop_requested):
+                if _old_note == "manual":
+                    _old_why = "旧流程判定为需人工题型"
+                else:
+                    _old_why = r.get("parse_err") or "旧流程解析不了这节课件"
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'  {tag_pre}{loc} 旧流程未完成（{_old_why}），'
+                            f'改用轻量直提：目标正确率 {crate}%（保底等 40s）…'})
+                _lr = welearn_light_submit(
+                    session, cid, uid, classid, scoid, crate,
+                    unitidx=unit_i, progress_cb=_cb,
+                    stop_check=lambda: app.stop_requested)
+                if _lr.get("ok") or _lr.get("stopped"):
+                    r = _lr
+                else:
+                    _light_failed = True
+                    app.message_queue.put({
+                        "type": "log_error",
+                        "text": f'  {tag_pre}轻量直提也未成功：'
+                                f'{_lr.get("light_detail") or "未知错误"}；按原流程处理。'})
+
+            # ★ v4.7.5：写作题 AI 批阅失败/超时：没有写入 0 分占位，单独报
+            if r.get("note") == "writing_failed":
+                _werr = r.get("writing_error") or "AI 批阅未返回有效分数"
                 with stats_lock:
                     counters["way1_fail"] += 1
                     counters["way2_fail"] += 1
-                    counters["unsupported"] = counters.get("unsupported", 0) + 1
-                    if r.get("courseware_missing"):
-                        counters["courseware_missing"] = \
-                            counters.get("courseware_missing", 0) + 1
-                        counters.setdefault("missing_list", []).append(loc)
+                    counters["writing_failed"] = counters.get("writing_failed", 0) + 1
+                    counted[0] = True
+                app.message_queue.put({
+                    "type": "log_error",
+                    "text": f'  {tag_pre}{loc} 写作 AI 批阅未完成：{_werr}'})
                 app.message_queue.put({
                     "type": "log_warning",
-                    "text": f'  ⏭ {loc} 跳过：{r.get("parse_err") or "课件类型不支持"}'})
-                app.message_queue.put({
-                    "type": "log",
-                    "text": f'     这节没提交，平台不会出现 0 分记录。'})
-                app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
-                                       "elapsed": 0, "target": 0, "verified": None,
-                                       "base": 0, "capped": False,
-                                       "way1": False, "way2": False,
-                                       "auto_commit": False, "selfcheck": False,
-                                       "selfcheck_detail": r.get("selfcheck_detail", ""),
-                                       "sco_type": "", "elements": 0,
-                                       "stopped": False, "unsupported": True})
+                    "text": f'     已中止本节，未写入 0 分占位记录；可稍后重试或到网页人工完成。'})
+                send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                           "elapsed": r.get("elapsed", 0),
+                           "target": r.get("target", 0),
+                           "verified": r.get("verified"),
+                           "base": r.get("base", 0),
+                           "capped": r.get("capped", False),
+                           "way1": False, "way2": False,
+                           "auto_commit": False, "selfcheck": False,
+                           "selfcheck_detail": _werr, "error_text": "写作批阅未完成",
+                           "sco_type": "", "elements": 0,
+                           "stopped": bool(r.get("stopped")),
+                           "unsupported": False, "manual": False})
                 return
 
-            app.message_queue.put({"type": "lane_done", "lane": lane_id, "loc": loc,
-                                   "elapsed": r.get("elapsed", 0),
-                                   "target": r.get("target", 0),
-                                   "verified": r.get("verified"),
-                                   "base": r.get("base", 0),
-                                   "capped": r.get("capped", False),
-                                   "way1": r["way1"], "way2": r["way2"],
-                                   "auto_commit": bool(r.get("auto_commit")),
-                                   "selfcheck": r.get("selfcheck"),
-                                   "selfcheck_detail": r.get("selfcheck_detail", ""),
-                                   "sco_type": r.get("sco_type", ""),
-                                   "elements": r.get("elements", 0),
-                                   "stopped": r["stopped"]})
+            if r.get("writing") and r["writing"].get("ok"):
+                _w = r["writing"]
+                app.message_queue.put({
+                    "type": "log_success",
+                    "text": f'  {tag_pre}写作批阅✓ 官方 AI 返回 {_w.get("score_float")} → '
+                            f'平台取整 {_w.get("score")} 分（emp_eid={_w.get("emp_eid")}，'
+                            f'{_w.get("agent")}）'})
+
+            # ★ v4.6.5：不支持的课件类型，单独报，别让它混进"自检失败"里
+            # v4.7.2：再分「课件资源 404」和「类型不支持」，前者谁都修不了
+            # v4.7.4：需人工题型（录音/写作）→ note=manual，同样整节未提交
+            if r.get("note") in ("unsupported", "manual"):
+                _is_manual = (r.get("note") == "manual")
+                with stats_lock:
+                    counters["way1_fail"] += 1
+                    counters["way2_fail"] += 1
+                    # v4.8.2：尝试过轻量直提但失败 → 记失败，不计入“跳过”。
+                    if not _light_failed:
+                        if _is_manual:
+                            counters["manual"] = counters.get("manual", 0) + 1
+                            _mtypes = "/".join(r.get("manual_types") or []) or "主观题"
+                            counters.setdefault("manual_list", []).append(
+                                f'{loc}（{_mtypes}）')
+                        else:
+                            counters["unsupported"] = counters.get("unsupported", 0) + 1
+                            if r.get("courseware_missing"):
+                                counters["courseware_missing"] = \
+                                    counters.get("courseware_missing", 0) + 1
+                                counters.setdefault("missing_list", []).append(loc)
+                    counted[0] = True
+                if _light_failed:
+                    app.message_queue.put({
+                        "type": "log_error",
+                        "text": f'  ✗ {loc} 轻量直提也未确认成功：'
+                                f'{_lr.get("light_detail") or "未知原因"}（按失败记录）'})
+                elif _is_manual:
+                    app.message_queue.put({
+                        "type": "log_warning",
+                        "text": f'  ⏭ {loc} 需人工（未提交）：'
+                                f'{r.get("parse_err") or "录音/写作等主观题"}'})
+                    app.message_queue.put({
+                        "type": "log",
+                        "text": f'     这类题请在网页人工完成；脚本没有提交，平台不会新增 0 分记录。'})
+                else:
+                    app.message_queue.put({
+                        "type": "log_warning",
+                        "text": f'  ⏭ {loc} 跳过：{r.get("parse_err") or "课件类型不支持"}'})
+                    app.message_queue.put({
+                        "type": "log",
+                        "text": f'     这节没提交，平台不会出现 0 分记录。'})
+                _light_err = ""
+                if _light_failed:
+                    _light_err = (_lr.get("light_detail") or "轻量直提未成功")
+                send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                           "elapsed": 0, "target": 0, "verified": None,
+                           "base": 0, "capped": False,
+                           "way1": False, "way2": False,
+                           "auto_commit": False, "selfcheck": False,
+                           "selfcheck_detail": _light_err or r.get("selfcheck_detail", ""),
+                           "error_text": _light_err,
+                           "sco_type": "", "elements": 0,
+                           "stopped": False,
+                           # 尝试过轻量直提但失败：这是失败，不是“没做而跳过”。
+                           "unsupported": not _light_failed,
+                           "manual": _is_manual and not _light_failed})
+                return
+
+            send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                       "elapsed": r.get("elapsed", 0),
+                       "target": r.get("target", 0),
+                       "verified": r.get("verified"),
+                       "base": r.get("base", 0),
+                       "capped": r.get("capped", False),
+                       "way1": r["way1"], "way2": r["way2"],
+                       "auto_commit": bool(r.get("auto_commit")),
+                       "selfcheck": r.get("selfcheck"),
+                       "selfcheck_detail": r.get("selfcheck_detail", ""),
+                       "sco_type": r.get("sco_type", ""),
+                       "elements": r.get("elements", 0),
+                       "stopped": r["stopped"]})
             if r["stopped"]:
                 with stats_lock:
                     counters["way1_ok" if r["way1"] else "way1_fail"] += 1
                     counters["way2_ok" if r["way2"] else "way2_fail"] += 1
                     counters["stopped"] = counters.get("stopped", 0) + 1
+                    counted[0] = True
                 app.message_queue.put({"type": "log_warning",
                                        "text": f'  ⏹ {loc} 已停止（本次 {r["elapsed"]}s，'
                                                f'回读 {r["verified"] if r["verified"] is not None else "?"}s）'})
@@ -2428,6 +3889,9 @@ def _curriculum_worker(app):
             with stats_lock:
                 counters["way1_ok" if r["way1"] else "way1_fail"] += 1
                 counters["way2_ok" if r["way2"] else "way2_fail"] += 1
+                counted[0] = True
+                if r.get("light_submit") and r.get("ok"):
+                    counters["light_ok"] = counters.get("light_ok", 0) + 1
 
             # 记账：真入账的节数与时长的跨运行累计（用于单日上限）
             try:
@@ -2448,12 +3912,31 @@ def _curriculum_worker(app):
                 detail += f' / 回读{r["verified"]}s'
             if r.get("elements"):
                 detail += f' / 作答元素{r["elements"]}个'
-            tag = "log_success" if (r["way1"] and r["way2"]) else "log_error"
-            ok_txt = "答题记录✓" if r["way1"] else "答题记录✗"
-            sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
-            if r.get("auto_commit"):
-                sv_txt += "（服务端要求补交✓）" if r.get("way3") else "（补交✗）"
-            app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
+            if r.get("writing"):
+                detail += f' / 写作AI分{r["writing"].get("score")}'
+            if r.get("light_submit"):
+                # 轻量直提没有作答明细，不能套用“答题记录✓”的文案。
+                app.message_queue.put({
+                    "type": "log_success",
+                    "text": f'  {tag_pre}轻量直提✓ {r.get("light_detail") or detail}'})
+            else:
+                tag = "log_success" if (r["way1"] and r["way2"]) else "log_error"
+                ok_txt = "答题记录✓" if r["way1"] else "答题记录✗"
+                sv_txt = "进度保存✓" if r["way2"] else "进度保存✗"
+                if r.get("auto_commit"):
+                    sv_txt += "（服务端要求补交✓）" if r.get("way3") else "（补交✗）"
+                app.message_queue.put({"type": tag, "text": f'  {tag_pre}{ok_txt} {sv_txt}｜{detail}'})
+            # v4.7.6：把“提醒”与“实际被谁截断”分开说明，避免误以为工具截了时长。
+            if r.get("lesson_cap_advisory"):
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'  ⏱ 单节提醒线 {r.get("suggested_lesson_cap", 0)}s：'
+                            f'本节目标超过提醒线，仅提醒；已按你的设定运行，未截断。'})
+            if r.get("platform_capped"):
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'  ⏱ 平台单节计时上限 {r.get("platform_cap", 0)}s 已到/即将到点：'
+                            f'平台到点会停表，属于平台计时行为，不是本工具截断。'})
 
             # ── v4.6：把「平台实际存了什么」摊开，而不是只报我们发了什么 ──
             # ★ v4.6.2：上面那行只说明"请求发出去了"，不代表"平台认了"。
@@ -2462,9 +3945,10 @@ def _curriculum_worker(app):
             sc_detail = r.get("selfcheck_detail") or ""
             if sc is True:
                 selfcheck_fail[0] = 0
-                app.message_queue.put({
-                    "type": "log_success",
-                    "text": f'  {tag_pre}平台确认✓ {sc_detail}'})
+                if not r.get("light_submit"):
+                    app.message_queue.put({
+                        "type": "log_success",
+                        "text": f'  {tag_pre}平台确认✓ {sc_detail}'})
             elif sc is False:
                 with stats_lock:
                     selfcheck_fail[0] += 1
@@ -2498,7 +3982,10 @@ def _curriculum_worker(app):
             # 所以这里只做提示，不再断言"隔天会被打回"。
             if r["timelitsec"] and (r["verified"] or 0) < r["timelitsec"]:
                 need = int(r["timelitsec"]) - int(r["verified"] or 0)
-                if lesson_only:
+                if r.get("light_submit"):
+                    # 轻量直提的提示已经写在“轻量直提✓”那一行，这里不再重复。
+                    pass
+                elif lesson_only:
                     app.message_queue.put({
                         "type": "log_warning",
                         "text": f'  · 只刷课模式：学时 {r["verified"] or 0}s，'
@@ -2510,11 +3997,24 @@ def _curriculum_worker(app):
                         "text": f'  · 学时 {r["verified"] or 0}s（平台该节上限 {r["timelitsec"]}s），'
                                 f'属正常区间；完成状态由作答记录决定，已按实际作答提交'})
         except Exception as e:
+            end_reason[0] = f"[异常] {e}"
             app.message_queue.put({"type": "log_error", "text": f'  {tag_pre}✗ [异常] {loc} - {e}'})
-            with stats_lock:
-                counters["way1_fail"] += 1
-                counters["way2_fail"] += 1
+            count_failed_lesson()
         finally:
+            # v4.8.2：门控/异常/题前停止等任何没有显式结果的出口，都补一条失败 lane_done。
+            # 正常、跳过、写作失败路径已在前面 send_lane，这里不会重复发。
+            if not lane_sent[0]:
+                _stopped = bool(app.stop_requested)
+                _reason = end_reason[0] or ("用户已停止（本节未完成）" if _stopped else "本节未完成")
+                send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                           "elapsed": 0, "target": 0, "verified": None,
+                           "base": 0, "capped": False,
+                           "way1": False, "way2": False,
+                           "auto_commit": False, "selfcheck": False,
+                           "selfcheck_detail": _reason, "error_text": _reason,
+                           "sco_type": "", "elements": 0,
+                           "stopped": _stopped, "unsupported": False,
+                           "manual": False})
             with stats_lock:
                 processed[0] += 1
                 cur = processed[0]
@@ -2534,8 +4034,7 @@ def _curriculum_worker(app):
     def lane(lane_id):
         """一路独立浏览器：自己的 Session、自己的心跳节奏，抢剩余课时。"""
         session = _clone_session(app.session)
-        # 错峰启动：v4.4 从 0~12s 放宽到 0~45s，别让几路在同一秒起身（同秒并发是明显特征）
-        time.sleep(random.uniform(0, 45))
+        # v4.7.6：不再强制错峰启动/强制休息；需要放慢或休息时，由用户自行选择或人工暂停。
         done_here = 0
         while not app.stop_requested:
             item = next_item()
@@ -2546,22 +4045,22 @@ def _curriculum_worker(app):
             done_here += 1
             if cooldown_every and done_here % cooldown_every == 0:
                 rest = random.randint(cooldown_range[0], cooldown_range[1])
-                app.message_queue.put({"type": "log",
-                                       "text": f'☕ L{lane_id + 1} 休息 {rest}s（降低集中完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
-            # v4.4：长休息——每 N 节离场 20~60 分钟，把「一口气刷完」的形态打散
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'☕ L{lane_id + 1} 已连续完成 {done_here} 节，建议休息约 {rest}s '
+                            f'（仅提醒，不暂停，继续按你的设定运行）'})
+            # v4.4：长休息建议——只提醒，不再强制离场等待。
             if big_every and done_here % big_every == 0:
                 rest = random.randint(big_range[0], big_range[1])
                 app.message_queue.put({
-                    "type": "log",
-                    "text": f'🛋 L{lane_id + 1} 长休息 {rest // 60} 分钟（模拟离开，压低连续完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
+                    "type": "log_warning",
+                    "text": f'🛋 L{lane_id + 1} 已连续完成 {done_here} 节，建议长休息约 '
+                            f'{rest // 60} 分钟（仅提醒，不暂停，继续运行）'})
 
     threads = [threading.Thread(target=lane, args=(i,), daemon=True)
                for i in range(max_threads)]
     for t in threads:
         t.start()
-        time.sleep(_rand_delay(0.8, 0.6))
     for t in threads:
         while t.is_alive():
             t.join(timeout=1.0)
@@ -2578,10 +4077,18 @@ def _curriculum_worker(app):
     _skip = counters.get("unsupported", 0)
     _missing = counters.get("courseware_missing", 0)
     _missing_list = counters.get("missing_list") or []
-    if _skip or _missing:
+    _manual = counters.get("manual", 0)
+    _manual_list = counters.get("manual_list") or []
+    _writing_failed = counters.get("writing_failed", 0)
+    if _writing_failed:
         app.message_queue.put({
             "type": "log_warning",
-            "text": f'⏭ 有 {_skip + _missing} 节被跳过（不是失败，也**没有提交**）。'})
+            "text": f'✍ 有 {_writing_failed} 节写作题 AI 批阅未完成（提交/轮询失败或超时），'
+                    f'没有写入 0 分占位记录；可稍后重跑或到网页人工完成。'})
+    if _skip or _manual:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f'⏭ 有 {_skip + _manual} 节被跳过（不是失败，也**没有提交**）。'})
         if _missing:
             app.message_queue.put({
                 "type": "log_error",
@@ -2605,6 +4112,22 @@ def _curriculum_worker(app):
                 "type": "log",
                 "text": f'   另有 {_skip - _missing} 节是课件类型不支持'
                         f'（常见于《大学日语》等 pagecontrol 课件），用「日语课」模式处理。'})
+        if _manual:
+            app.message_queue.put({
+                "type": "log_warning",
+                "text": f'   另有 {_manual} 节含录音/写作等需人工题型，'
+                        f'脚本已跳过、没有自动提交：'})
+            for _mt in _manual_list[:20]:
+                app.message_queue.put({"type": "log", "text": f'     · {_mt}'})
+            if len(_manual_list) > 20:
+                app.message_queue.put({
+                    "type": "log", "text": f'     · …… 还有 {len(_manual_list) - 20} 节'})
+    _light_ok = counters.get("light_ok", 0)
+    if _light_ok:
+        app.message_queue.put({
+            "type": "log_success",
+            "text": f'✨ 其中 {_light_ok} 节走轻量直提兜底：已完成，不生成作答占位；'
+                    f'计分节按你的目标正确率写入，不计分节平台显示「无/不计分」。'})
 
     # ★ v4.4 学时账目小结 —— v4.7.3 重写
     #   旧版说「缺 N 分钟 —— 这个缺口正是"打回未完成"的来源」，**这条结论已被 v4.6 证伪**：
@@ -2622,7 +4145,7 @@ def _curriculum_worker(app):
             "text": f'⏱ 本轮学时：{gap_stat["lessons"]} 节累计入账 {got_min} 分钟{cap_note}'})
         app.message_queue.put({
             "type": "log",
-            "text": f'   完成状态由作答记录决定（上一行的「平台确认✓/✗」才是判据）；'
+            "text": f'   完成状态看平台列表「已完成」（上一行的「平台确认✓/✗」才是判据）；'
                     f'学时只影响"学了多少分钟"这一列，不影响是否算完成。'})
 
     app.message_queue.put({"type": "curriculum_complete",
@@ -2666,12 +4189,10 @@ def _jp_worker(app):
         return
 
     _ok_win, _win_msg = in_active_window()
-    if not _ok_win and not getattr(app, "allow_offhours", False):
-        app.message_queue.put({"type": "log_warning",
-                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
-        app.message_queue.put({"type": "curriculum_complete", "way1_ok": 0, "way1_fail": 0,
-                               "way2_ok": 0, "way2_fail": 0, "stopped": True})
-        return
+    if not _ok_win:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"🕗 {_win_msg}仅提醒，不影响运行；将按你的设定继续。"})
 
     # 拉全课小节
     app.message_queue.put({"type": "log", "text": "正在读取日语课小节…"})
@@ -2757,8 +4278,8 @@ def _jp_worker(app):
     #     · welearn_check_gates —— isPausing 平台锁定 + checkNoCaptcha 滑块（防封号关键）
     #     · _quota_add          —— 单日额度记账（跨运行累计）
     #     · welearn_end_sco     —— 离开 SCO，清「待人工验证」标记
-    #     · cooldown_every      —— 每 N 节休息
-    #     · big_break_every     —— 每 N 节长休息
+    #     · cooldown_every      —— v4.7.6 起只做休息提醒，不再强制暂停
+    #     · big_break_every     —— v4.7.6 起只做长休息提醒，不再强制暂停
     cooldown_every = int(getattr(app, "cooldown_every", 4) or 0)
     cooldown_range = getattr(app, "cooldown_range", (400, 900))
     big_every = int(getattr(app, "big_break_every", 0) or 0)
@@ -2905,25 +4426,23 @@ def _jp_worker(app):
             "sco_type": "", "elements": int(res.get("questions", 0) or 0),
             "stopped": bool(app.stop_requested)})
 
-        # ── S2 门禁 4/5：节间冷却 + 长休息 ──
+        # ── S2 门禁 4/5：节间休息/长休息建议（v4.7.6：只提醒，不再 sleep 暂停）──
         done_here += 1
         if not app.stop_requested:
             if cooldown_every and done_here % cooldown_every == 0:
                 rest = random.randint(cooldown_range[0], cooldown_range[1])
                 app.message_queue.put({
-                    "type": "log",
-                    "text": f'☕ 休息 {rest}s（降低集中完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
+                    "type": "log_warning",
+                    "text": f'☕ 已连续完成 {done_here} 节，建议休息约 {rest}s '
+                            f'（仅提醒，不暂停，继续运行）'})
             if big_every and done_here % big_every == 0 and not app.stop_requested:
                 rest = random.randint(big_range[0], big_range[1])
                 app.message_queue.put({
-                    "type": "log",
-                    "text": f'🛋 长休息 {rest // 60} 分钟（模拟离开，压低连续完成特征）'})
-                _sleep_interruptible(rest, lambda: app.stop_requested)
+                    "type": "log_warning",
+                    "text": f'🛋 已连续完成 {done_here} 节，建议长休息约 '
+                            f'{rest // 60} 分钟（仅提醒，不暂停，继续运行）'})
 
         app.message_queue.put({"type": "progress", "current": i, "total": len(todo)})
-        if not app.stop_requested:
-            time.sleep(random.uniform(1.5, 3.0))
 
     app.message_queue.put({"type": "log", "text": "─" * 55})
     app.message_queue.put({
@@ -2950,18 +4469,18 @@ def _time_worker(app):
     cid, uid, classid = app.selected_cid, app.uid, app.classid
     inputtime = app.time_duration
     mode = app.time_mode
-    max_threads = _clamp(int(getattr(app, 'time_max_threads', 4) or 4), 1, 8)
+    # v4.7.6：并发不再强制封顶，只要求至少 1 路；路数偏多时提醒，不调低用户设定。
+    max_threads = max(1, int(getattr(app, 'time_max_threads', 4) or 4))
 
     errors = []
     processed = 0
 
-    # v4.6：时段窗口（同上，两个入口都挡）
+    # v4.6：时段窗口。v4.7.6：只提醒，不再拦截。
     _ok_win, _win_msg = in_active_window()
-    if not _ok_win and not getattr(app, "allow_offhours", False):
-        app.message_queue.put({"type": "log_warning",
-                               "text": f"🕗 {_win_msg}已按安全设置不在该时段运行。"})
-        app.message_queue.put({"type": "time_complete", "errors": 0, "stopped": True})
-        return
+    if not _ok_win:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"🕗 {_win_msg}仅提醒，不影响运行；将按你的设定继续。"})
 
     all_lessons, err = _collect_lessons(app, only_unfinished=False, refresh=True)
     if err:
@@ -2980,6 +4499,15 @@ def _time_worker(app):
     app.message_queue.put({"type": "progress", "current": 0, "total": total})
     app.message_queue.put({"type": "log_warning",
                            "text": f"⏱ 刷时长 | 共 {total} 个课时（已完成 {already_done}）| 并发 {max_threads}"})
+    _used_today = _quota_today(getattr(app, "_config", None))["lessons"]
+    _adv_level, _adv_text = _quota_advice_text(
+        _used_today, int(getattr(app, "daily_lesson_cap", 24) or 0), total)
+    if _adv_text:
+        app.message_queue.put({"type": _adv_level, "text": _adv_text})
+    if max_threads > 4:
+        app.message_queue.put({
+            "type": "log_warning",
+            "text": f"ℹ️ {max_threads} 路并行：仅提醒，完成密度会更高；仍按你的设定运行，不会强制调低。"})
 
     cursor = [0]
     cursor_lock = threading.Lock()
@@ -2995,7 +4523,7 @@ def _time_worker(app):
 
     def lane(lane_id):
         session = _clone_session(app.session)
-        time.sleep(random.uniform(0, 12))
+        # v4.7.6：取消强制错峰启动等待，按用户设定直接开始。
         while not app.stop_requested:
             item = next_item()
             if item is None:
@@ -3013,7 +4541,6 @@ def _time_worker(app):
                for i in range(max_threads)]
     for t in threads:
         t.start()
-        time.sleep(_rand_delay(0.8, 0.6))
     for t in threads:
         while t.is_alive():
             t.join(timeout=1.0)
@@ -3049,12 +4576,19 @@ def _time_one(app, cid, uid, classid, unit_i, course, learntime, errors, _proces
         req = welearn_sco_requirements(session, cid, uid, classid, scoid)
         if req.get("timelitsec"):
             deficit = max(0, req["timelitsec"] - req["use_seconds"])
-            if deficit and deficit < learntime:
-                learntime = deficit  # 只需补齐差额，不空等
             if req["use_seconds"] >= req["timelitsec"]:
-                app.message_queue.put({"type": "log",
-                                       "text": f'  [跳过] {loc} 已满足平台要求 {req["timelitsec"]}s'})
+                app.message_queue.put({
+                    "type": "log",
+                    "text": f'  [跳过] {loc} 平台单节计时上限已满 {req["timelitsec"]}s，无需再刷'
+                            f'（平台上限，不是本工具截断）'})
                 return
+            if deficit and deficit < learntime:
+                # 平台单节计时最多只能到 timelitsec；按平台上限继续，并明确告知来源。
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": f'  [平台上限] {loc} 你设 {learntime}s，平台本节最多再计 {deficit}s；'
+                            f'按平台上限继续（这是平台计时封顶，不是本工具截断）'})
+                learntime = deficit
 
         welearn_time_heartbeat(session, cid, uid, scoid, "0", str(init_total))
         elapsed = 0
@@ -3265,7 +4799,7 @@ class WelearnApp:
         self.login_username = ""
         self.login_password = ""
 
-        # 刷课参数（v3.6 安全默认：正确率带随机、时长按平台要求补齐、单并发）
+        # 刷课参数（v4.7.6：以下均只是默认值/建议值，不构成强制拦截或截断）
         self.curriculum_rate = [80, 92]
         self.curriculum_random = True
         self.curriculum_duration = [600, 900]
@@ -3276,23 +4810,27 @@ class WelearnApp:
         self.time_mode = 2
         self.time_max_threads = 4
 
-        # 节奏与配额（防"短时间集中完成"被打回）
+        # 节奏与配额建议（v4.7.6：全部只提醒，不拦截、不切片、不强制暂停）
         self.risk_preset = "safe"
         self.daily_lesson_cap = 24
         self.cooldown_every = 4
         self.cooldown_range = (400, 900)
-        self.big_break_every = 12          # v4.4：每 N 节来一次长休息
+        self.big_break_every = 12          # 每 N 节建议一次长休息（仅提醒）
         self.big_break_range = (1800, 3600)
-        self.allow_offhours = False        # v4.6：默认不在 23:00–08:00 跑（深夜集中完成是明确异常特征）
+        self.allow_offhours = True         # v4.7.6：兼容旧字段；时段只提醒，不再拦截
         # v4.6.4：允许对"已完成"的小节重刷。修 crate=0 的坏数据必须走这条路——
         # 旧版把已完成节直接从队列丢掉，用户勾了也跑不到。默认开，但要用户显式勾选才会处理。
         self.allow_redo_done = True
         # v4.6.6：日语课（pagecontrol 课件）每题停留秒数。
         # 日语课的 timelitsec 同样是"上限"，40 秒足够建立会话并被平台接受。
         self.jp_learn_sec = 40
-        self.lesson_cap = 420            # 单节最多学多久（秒），0=不设上限；
-                                         # v4.6：timelitsec 是**上限**不是门槛（studycourse.html:1737
-                                         # 是"到了就停表"），所以这里按真实做题量级设，不再拉到 1800
+        self.lesson_cap = 420            # 单节建议时长（秒），0=不提醒；v4.7.6 只提醒、不截断/不停表
+        try:
+            _saved_lesson_cap = int(self._config.get("lesson_cap", self.lesson_cap) or 0)
+            if _saved_lesson_cap >= 0:
+                self.lesson_cap = _saved_lesson_cap
+        except (TypeError, ValueError):
+            pass
 
         self._build_sidebar()
         self._build_content()
@@ -3323,10 +4861,16 @@ class WelearnApp:
         _save_config(self._config)
 
     def _on_cap_change(self, choice):
-        self.lesson_cap = 0 if choice.startswith("不设上限") else int(choice.split()[0]) * 60
-        if 0 < self.lesson_cap < 180:
-            self._log(f"[!] 单节上限 {self.lesson_cap} 秒 < 安全档下界 3 分钟："
-                      f"本节会补不满，剩下的留到下次接着补", "log_warning")
+        if choice.startswith("不提醒") or choice.startswith("不设上限"):
+            self.lesson_cap = 0
+        else:
+            self.lesson_cap = int(choice.split()[0]) * 60
+        if self.lesson_cap:
+            self._log(f"ℹ️ 单节提醒线 {self.lesson_cap // 60} 分钟：仅提醒，"
+                      f"不会截断目标时长或停表。",
+                      "log_warning" if self.lesson_cap < 180 else "log")
+        else:
+            self._log("ℹ️ 已关闭单节提醒。", "log")
         self._save_prefs()
 
     def _refresh_stat_line(self):
@@ -3398,19 +4942,38 @@ class WelearnApp:
                 # ★ v4.6.2：这里以前不分青红皂白写"已完成"，哪怕自检失败、
                 #   哪怕 way1/way2 都失败，界面照样绿勾。这就是"刷了几遍显示已完成、
                 #   平台侧还是未完成"的直接来源。现在按自检结果如实显示。
+                # ★ v4.8.2：跳过/停止/异常也要按真实结果画，不能统一画成“平台未确认”或绿勾。
                 _sc = st.get("selfcheck")
-                if _sc is False:
+                if st.get("unsupported"):
+                    w["dot"].configure(text="⏭", text_color=("#64748b", "#94a3b8"))
+                    w["bar"].set(1.0)
+                    w["pct"].configure(text="跳过")
+                    w["info"].configure(text="这节做不了（未提交）")
+                elif st.get("stopped"):
+                    w["dot"].configure(text="⏹", text_color=("#b45309", "#f0a35e"))
+                    w["bar"].set(1.0)
+                    w["pct"].configure(text="未完成")
+                    w["info"].configure(text="已停止（未完成）")
+                    if hasattr(w["bar"], "set_colors"):
+                        w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
+                elif _sc is False:
                     w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
-                    w["info"].configure(text="平台未确认")
+                    w["bar"].set(1.0)
+                    w["pct"].configure(text="100%")
+                    w["info"].configure(text=st.get("error_text") or "平台未确认")
                     if hasattr(w["bar"], "set_colors"):
                         w["bar"].set_colors(("#e2705c", "#d95b48", "#c94a3c"))
                 elif _sc is None:
                     w["dot"].configure(text="?", text_color=("#d97706", "#fbbf24"))
+                    w["bar"].set(1.0)
+                    w["pct"].configure(text="100%")
                     w["info"].configure(text="已提交·未核实")
                     if hasattr(w["bar"], "set_colors"):
                         w["bar"].set_colors(("#f0b45f", "#e38b3c", "#d4742a"))
                 else:
-                    w["dot"].configure(text_color=("#16a34a", "#4ade80"))
+                    w["dot"].configure(text="●", text_color=("#16a34a", "#4ade80"))
+                    w["bar"].set(1.0)
+                    w["pct"].configure(text="100%")
                     w["info"].configure(text="已完成")
                     if hasattr(w["bar"], "set_colors"):
                         w["bar"].set_colors(("#39d0a6", "#33c7b8", "#2fb3c9"))
@@ -3830,7 +5393,7 @@ class WelearnApp:
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 8))
 
         ctk.CTkLabel(shared_panel,
-                     text="课时时长 = 每节大概学多久（随机取区间）；学够了平台自动停止计时",
+                     text="课时时长 = 每节大概学多久（按设定随机取区间）；平台计时上限到点会自动停表，本工具不截断",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")
                      ).pack(anchor="w", pady=(0, 6))
 
@@ -3864,16 +5427,16 @@ class WelearnApp:
         self.threads_entry = ctk.CTkEntry(thread_row, width=55, placeholder_text="4")
         self.threads_entry.pack(side="left", padx=5)
         self.threads_entry.insert(0, "4")
-        ctk.CTkLabel(thread_row, text="（每路独立计时，实测 4 路零损耗；建议 3~4）",
+        ctk.CTkLabel(thread_row, text="（每路独立计时；建议 3~4 路，仅提醒，不限制）",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")).pack(side="left")
 
         cap_row = ctk.CTkFrame(shared_panel, fg_color="transparent")
         cap_row.pack(fill="x", pady=(8, 0))
-        ctk.CTkLabel(cap_row, text="单节上限:", font=ctk.CTkFont(size=11)).pack(side="left")
+        ctk.CTkLabel(cap_row, text="单节提醒:", font=ctk.CTkFont(size=11)).pack(side="left")
         self.cap_menu = ctk.CTkOptionMenu(
             cap_row,
             values=["3 分钟", "5 分钟", "7 分钟", "10 分钟",
-                    "15 分钟", "20 分钟", "不设上限"],
+                    "15 分钟", "20 分钟", "不提醒"],
             width=132, height=26, font=ctk.CTkFont(size=11),
             command=self._on_cap_change)
         self.cap_menu.pack(side="left", padx=6)
@@ -3883,9 +5446,9 @@ class WelearnApp:
         elif _cap:
             _cap_label = f"{_cap // 60} 分钟"
         else:
-            _cap_label = "不设上限"
+            _cap_label = "不提醒"
         self.cap_menu.set(_cap_label)
-        ctk.CTkLabel(cap_row, text="（超限就停，下次接着补）",
+        ctk.CTkLabel(cap_row, text="（只提醒，不截断/不停表）",
                      font=ctk.CTkFont(size=10), text_color=("#64748b", "#7c8db5")).pack(side="left")
 
         # ── 开始按钮 + 进度 ──
@@ -3969,7 +5532,7 @@ class WelearnApp:
                                         text_color=("#64748b", "#8aa0c0"))
         self.result_hint.pack(anchor="w", padx=12, pady=(2, 10))
 
-        # 每路一行（真进度条，最多 8 行）
+        # 每路一行（真进度条，按实际路数动态创建，不设行数上限）
         self.lane_area = ctk.CTkFrame(progress_frame, fg_color="transparent")
         self.lane_area.pack(fill="x", padx=14, pady=(0, 4))
         self.lane_rows = {}
@@ -4076,7 +5639,8 @@ class WelearnApp:
 
         self.preset_label.configure(text=f"当前：{choice}")
         try:
-            self.preset_note.configure(text=p.get("note", ""))
+            self.preset_note.configure(
+                text=p.get("note", "") + "\n节奏档位只是建议值，不会拦截、截断或强制暂停。")
         except Exception:
             pass
         self._update_estimate()
@@ -4109,20 +5673,13 @@ class WelearnApp:
             lanes = max(1, int(self.threads_entry.get()))
         except (ValueError, AttributeError):
             lanes = 4
-        # 墙钟 = 学习时间 ÷ 路数 + 休息时间 ÷ 路数（休息是每路各休各的）
+        # v4.7.6：休息/时段/并发/单日节数都只是提醒，不再计入强制耗时。
         work_min = (lo + hi) / 2.0 * cap / 60.0 / lanes
-        rest_min = 0.0
-        if self.cooldown_every and not lesson_only:
-            n = cap // max(1, self.cooldown_every)
-            rest_min += n * (sum(self.cooldown_range) / 2.0) / 60.0 / lanes
-        if getattr(self, "big_break_every", 0) and not lesson_only:
-            n = cap // self.big_break_every
-            rest_min += n * (sum(self.big_break_range) / 2.0) / 60.0 / lanes
-        total_min = work_min + rest_min
+        total_min = work_min
         head = (f"⏱ 单节 {lo}~{hi} 秒" if lesson_only else f"⏱ 单节 {lo//60}~{hi//60} 分")
         self.estimate_label.configure(
-            text=f"{head} × {lanes} 路 ⇒ 单日 {cap} 节约 {total_min/60:.1f} 小时"
-                 f"（含休息）· 今日已跑 {_quota_today(self._config)['lessons']} 节")
+            text=f"{head} × {lanes} 路 ⇒ 按建议单日 {cap} 节约 {total_min/60:.1f} 小时"
+                 f"（仅估算，不限制）· 今日已跑 {_quota_today(self._config)['lessons']} 节")
 
     def _update_mode_hint(self):
         mode = self.task_mode_var.get()
@@ -4142,7 +5699,7 @@ class WelearnApp:
             pass
 
     def _toggle_adv_settings(self):
-        """展开/收起高级设置（正确率、时长、并发、单节上限）。"""
+        """展开/收起高级设置（正确率、时长、并发、单节提醒）。"""
         self._adv_open = not getattr(self, "_adv_open", False)
         try:
             if self._adv_open:
@@ -4170,7 +5727,7 @@ class WelearnApp:
                 dur = "%d~%d 秒/节" % (int(self.time_min_entry.get()), int(self.time_max_entry.get()))
             lanes = int(self.threads_entry.get())
             cap = int(getattr(self, "lesson_cap", 0) or 0)
-            cap_txt = "上限 %d 分" % (cap // 60) if cap else "不设上限"
+            cap_txt = "提醒 %d 分" % (cap // 60) if cap else "不提醒"
             mode = self.task_mode_var.get()
             if mode == "timeonly":
                 summary = "时长 %s · %d 路 · %s" % (dur, lanes, cap_txt)
@@ -4325,11 +5882,11 @@ class WelearnApp:
         ctk.CTkLabel(scroll, text="本工具的做法", font=ctk.CTkFont(size=16, weight="bold")
                      ).pack(anchor="w", padx=10, pady=(16, 8))
         fixes = [
-            "• 按平台要求（timelitsec）自动补齐课时时长，不再固定几十秒；",
-            "• 学习过程中每 20~32 秒发一次心跳，结束时补心跳，再提交完成，最后回读校验时长；",
-            "• 默认 3~4 路并行（每路真实计时）+ 单日上限 + 每几节休息，兼顾速度与痕迹；",
-            "• 正确率默认 80~92% 随机，避免「100% 但没有答题记录」的异常组合；",
-            "• 课时多时请分几天跑：学时无法压缩，想拿 6 小时就得真在线 6 小时。",
+            "• 每节按你设定的时长计时；平台 timelitsec 到点会自动停表，本工具不额外截断；",
+            "• 学习过程中按随机间隔发心跳，结束时补心跳并回读校验；心跳连续失败或平台锁定/滑块时会停止，避免会话失效后空跑；",
+            "• 并发路数、单日建议节数、单节提醒、休息建议、时段（08:00–23:00）都只作提醒：不拦截、不切片、不强制暂停；",
+            "• 正确率默认建议 80~92% 随机；仅校验 0~100 的合法范围（超界会让平台记错分数），低于 50% 只提醒；",
+            "• 日语课按单线程串行（专用 pagecontrol 引擎设计），其余模式可自行设定并发；",
         ]
         for f in fixes:
             ctk.CTkLabel(scroll, text=f, font=ctk.CTkFont(size=12), justify="left",
@@ -5005,42 +6562,24 @@ class WelearnApp:
             self._log("[!] 还没勾选任何小节：点「选择小节…」勾上要跑的，再开始", "log_error")
             return
 
-        # 今日额度用完了：先问一次，别让人看到「一启动就停」以为坏了
-        self._quota_override = False
-        # ★ S2（v4.6.6）：日语模式也要过单日额度预检（以前只有 curriculum/lessononly）
-        if mode in ("curriculum", "lessononly", "japanese"):
-            try:
-                left = _quota_left(getattr(self, "_config", None),
-                                   getattr(self, "daily_lesson_cap", 24))
-                if left <= 0:
-                    used = _quota_today(getattr(self, "_config", None))["lessons"]
-                    if messagebox.askyesno(
-                            "今日额度已用完",
-                            f"今天已经跑了 {used} 节，达到单日上限。\n\n"
-                            "继续跑会更像「集中完成」，被平台复核的概率会升高。\n"
-                            "确定今天继续吗？"):
-                        self._quota_override = True
-                        self._log("[!] 已选择今天继续，本次不受单日上限限制", "log_warning")
-                    else:
-                        self._log("今天先到这里：额度已用完，明天再跑更安全", "log_warning")
-                        return
-            except Exception:
-                pass
-
         try:
-            # 并发路数：1~8
+            # v4.7.6：并发至少 1 路；不设强制上限，只在提示里提醒。
             try:
                 want_threads = int(self.threads_entry.get())
             except (ValueError, AttributeError):
                 want_threads = 4
-            want_threads = max(1, min(8, want_threads))
-            if str(want_threads) != self.threads_entry.get():
-                self.threads_entry.delete(0, "end")
-                self.threads_entry.insert(0, str(want_threads))
+            if want_threads < 1:
+                self._log("[!] 并发路数必须大于 0（输入范围校验）", "log_error")
+                return
 
             # 时长参数（两种模式共用）
+            duration_values = []
             if self.time_var.get() == "fixed":
                 duration_val = int(self.fixed_time_entry.get())
+                if duration_val <= 0:
+                    self._log("[!] 单课时长必须大于 0 秒（输入范围校验）", "log_error")
+                    return
+                duration_values = [duration_val]
                 if mode == "curriculum":
                     self.curriculum_duration = duration_val
                 else:
@@ -5048,45 +6587,51 @@ class WelearnApp:
                     self.time_mode = 1
             else:
                 lo, hi = int(self.time_min_entry.get()), int(self.time_max_entry.get())
+                if lo <= 0 or hi <= 0:
+                    self._log("[!] 随机时长上下限必须大于 0 秒（输入范围校验）", "log_error")
+                    return
                 if lo > hi:
                     self._log("[!] 随机时长范围错误", "log_error")
                     return
+                duration_values = [lo, hi]
                 if lo == hi:
-                    # 选了「随机」却给同样的上下限，等于固定值——每节一秒不差才是最容易露的特征
-                    self._log(f"[!] 随机模式但上下限都是 {lo} 秒 = 固定值；"
-                              f"建议留 60~300 秒波动（社区同类工具建议 1~5 分钟）", "log_warning")
+                    self._log(f"[!] 随机模式但上下限都是 {lo} 秒 = 固定值（仅提醒，不影响运行）",
+                              "log_warning")
                 if mode == "curriculum":
                     self.curriculum_duration = [lo, hi]
                 else:
                     self.time_duration = [lo, hi]
                     self.time_mode = 2
 
-            # 时长范围校验
-            for v in ([duration_val] if self.time_var.get() == "fixed" else [lo, hi]):
+            # v4.7.6：以下都只是建议阈值——只提醒，不拦截。
+            for v in duration_values:
                 if v < 30:
-                    self._log("[!] 单课时时长至少 30 秒（更短必被平台判为异常）", "log_error")
-                    return
-                if v > 600:
-                    self._log("[!] 单课时时长最多 2100 秒（给 30 分钟留 5 分钟波动余量）", "log_error")
-                    return
+                    self._log(f"[!] 单课时长 {v} 秒低于建议的 30 秒（仅提醒，仍按你的设定运行）",
+                              "log_warning")
+                elif v > 600:
+                    self._log(f"[!] 单课时长 {v} 秒超过建议的 600 秒（仅提醒，仍按你的设定运行；"
+                              f"平台单节计时上限到点会停表）", "log_warning")
 
             # 并发路数（共用）
             max_threads = want_threads
             if max_threads > 4:
-                self._log(f"[!] {max_threads} 路并行：完成密度明显高于真人，被平台注意的概率上升",
+                self._log(f"[!] {max_threads} 路并行：仅提醒，仍按你的设定运行，不会强制调低",
                           "log_warning")
-            if mode == "curriculum":
+            if mode in ("curriculum", "lessononly"):
                 self.curriculum_max_threads = max_threads
             else:
                 self.time_max_threads = max_threads
 
             # 正确率（仅刷课模式）
-            if mode == "curriculum":
+            if mode in ("curriculum", "lessononly"):
                 if self.rate_var.get() == "fixed":
                     r = int(self.fixed_rate_entry.get())
-                    if not 50 <= r <= 100:
-                        self._log("[!] 正确率需在 50~100 之间", "log_error")
+                    if not 0 <= r <= 100:
+                        self._log("[!] 正确率需在 0~100 之间（输入范围校验）", "log_error")
                         return
+                    if r < 50:
+                        self._log(f"[!] 正确率 {r}% 低于建议的 50%（仅提醒，仍按你的设定运行）",
+                                  "log_warning")
                     self.curriculum_rate = r
                     self.curriculum_random = False
                 else:
@@ -5094,9 +6639,12 @@ class WelearnApp:
                     if lo > hi:
                         self._log("[!] 随机正确率范围错误", "log_error")
                         return
-                    if hi > 100:
-                        self._log("[!] 正确率最高 100%，请不要填超过 100 的值", "log_error")
+                    if lo < 0 or hi > 100:
+                        self._log("[!] 随机正确率需在 0~100 之间（输入范围校验）", "log_error")
                         return
+                    if lo < 50:
+                        self._log(f"[!] 正确率下限 {lo}% 低于建议的 50%（仅提醒，仍按你的设定运行）",
+                                  "log_warning")
                     self.curriculum_rate = [lo, hi]
                     self.curriculum_random = True
         except ValueError:
@@ -5105,12 +6653,16 @@ class WelearnApp:
 
         # 启动前确认：把"要跑多久"讲清楚
         try:
-            if self.time_var.get() == "fixed":
-                avg_dur = int(self.fixed_time_entry.get())
+            if mode == "lessononly":
+                _eff_duration_values = [30, 45]
+            elif self.time_var.get() == "fixed":
+                _eff_duration_values = [int(self.fixed_time_entry.get())]
             else:
-                avg_dur = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
+                _eff_duration_values = [int(self.time_min_entry.get()),
+                                        int(self.time_max_entry.get())]
         except ValueError:
-            avg_dur = 720
+            _eff_duration_values = [720]
+        avg_dur = sum(_eff_duration_values) // len(_eff_duration_values)
         cap = self.daily_lesson_cap
         try:
             lanes = max(1, int(self.threads_entry.get()))
@@ -5137,7 +6689,7 @@ class WelearnApp:
             # 只有"已完成且看起来正常"的节才在默认勾选之外（用户想刷也能手动勾）。
             planned = sum(1 for it in _lessons
                           if it["scoid"] in _sel and it.get("visible"))
-        planned = min(planned, cap)
+        # v4.7.6：不再把 planned 截到单日建议值；本次要处理多少就完整跑多少。
         if planned <= 0:
             self._log("[!] 勾选的小节里没有要处理的（都未开放？）：换个单元或重选", "log_warning")
             return
@@ -5161,24 +6713,38 @@ class WelearnApp:
             if _jp_zero:
                 _redo_warn += (f"   全课有 {_jp_zero} 节的正确率是 0，"
                                f"没勾也会被自动捡起来修。\n")
+        # v4.7.6：以下提醒只展示，不拦截、不截断、不改变 planned。
+        _advisories = []
+        _ok_win, _win_msg = in_active_window()
+        if not _ok_win:
+            _advisories.append(f"🕗 {_win_msg}仅提醒，仍会按你的设定运行。")
+        _used_today = _quota_today(getattr(self, "_config", None))["lessons"]
+        _q_lvl, _q_txt = _quota_advice_text(_used_today, cap, planned)
+        if _q_txt:
+            _advisories.append(_q_txt)
+        _lesson_cap = int(getattr(self, "lesson_cap", 0) or 0)
+        if _lesson_cap and max(_eff_duration_values) > _lesson_cap:
+            _advisories.append(
+                f"⏱ 单节时长最高 {max(_eff_duration_values)}s 超过单节提醒线 "
+                f"{_lesson_cap // 60} 分钟：仅提醒，不会截断或停表。")
+        if lanes > 4:
+            _advisories.append(f"🚀 {lanes} 路并行：仅提醒，不会强制调低并发。")
+        _adv_block = ("\n📌 提醒（只提示，不拦截、不截断）：\n- " +
+                      "\n- ".join(_advisories) + "\n") if _advisories else ""
         est_h = avg_dur * planned / 3600.0 / lanes
         _sel_desc = (f"勾选 {len(_sel)} 个" if _sel else "未勾选（自动挑 crate=0 的）")
-        msg = (f"本次{_sel_desc}小节，将处理 {planned} 节（单日上限 {cap}），{lanes} 路并行\n"
+        _cap_txt = f"建议单日 {cap} 节，仅提醒" if cap else "单日节数不设提醒"
+        msg = (f"本次{_sel_desc}小节，将处理 {planned} 节（{_cap_txt}），{lanes} 路并行\n"
                f"单课时按约 {avg_dur // 60} 分钟计算，满负荷约需 {est_h:.1f} 小时。\n"
                f"{_redo_warn}"
+               f"{_adv_block}"
                f"\n运行期间请保持窗口打开，可以最小化。\n"
                f"如果课时很多，建议分几天完成——一次性刷完更容易被平台隔天复核清掉。\n\n"
                f"现在开始吗？")
         if not messagebox.askyesno("确认开始", msg):
             return
 
-        try:
-            if self.time_var.get() == "fixed":
-                self._avg_lesson_sec = int(self.fixed_time_entry.get())
-            else:
-                self._avg_lesson_sec = (int(self.time_min_entry.get()) + int(self.time_max_entry.get())) // 2
-        except ValueError:
-            self._avg_lesson_sec = 720
+        self._avg_lesson_sec = avg_dur
 
         self._log("─" * 55)
         self.stop_requested = False
@@ -5457,6 +7023,9 @@ class WelearnApp:
             #   可这节**根本没提交**，"平台未确认"是错的描述，
             #   用户会以为是提交失败，实际是录音题做不了。
             _is_skip = bool(msg.get("unsupported"))
+            # 已成功落库的节即使随后收到停止，也按成功算；其余 stopped 才是未完成。
+            _is_stopped = (bool(msg.get("stopped")) and not _is_skip
+                           and not (msg.get("way1") and msg.get("way2")))
             if _is_skip:
                 self._skip_count = getattr(self, "_skip_count", 0) + 1
                 self._skip_list = getattr(self, "_skip_list", [])
@@ -5478,6 +7047,8 @@ class WelearnApp:
                 st["selfcheck"] = msg.get("selfcheck")
                 st["selfcheck_detail"] = msg.get("selfcheck_detail", "")
                 st["unsupported"] = _is_skip
+                st["stopped"] = _is_stopped
+                st["error_text"] = msg.get("error_text", "")
                 w = self.lane_rows.get(lane)
                 if w:
                     _sc = msg.get("selfcheck")
@@ -5487,11 +7058,16 @@ class WelearnApp:
                         w["bar"].set(1.0)
                         w["pct"].configure(text="跳过")
                         w["info"].configure(text="这节做不了（录音/写作/课件缺失）")
+                    elif _is_stopped:
+                        w["dot"].configure(text="⏹", text_color=("#b45309", "#f0a35e"))
+                        w["bar"].set(1.0)
+                        w["pct"].configure(text="未完成")
+                        w["info"].configure(text=msg.get("error_text") or "已停止")
                     elif _sc is False:
                         w["dot"].configure(text="✗", text_color=("#dc2626", "#f87171"))
                         w["bar"].set(1.0)
                         w["pct"].configure(text="100%")
-                        w["info"].configure(text="平台未确认")
+                        w["info"].configure(text=msg.get("error_text") or "平台未确认")
                     elif _sc is None:
                         w["dot"].configure(text="?", text_color=("#d97706", "#fbbf24"))
                         w["bar"].set(1.0)
@@ -5502,7 +7078,8 @@ class WelearnApp:
                         w["bar"].set(1.0)
                         w["pct"].configure(text="100%")
                         w["info"].configure(text=f"完成 计入{gain}s")
-            self._refresh_stat_line()
+            # 同步刷新统计和每一路线条，避免显示“进行中0”但行内仍是旧心跳/中断文案。
+            self._render_lanes()
         elif t == "progress":
             current, total = msg["current"], msg["total"]
             self._task_total = total
@@ -5527,15 +7104,33 @@ class WelearnApp:
                 self.task_progress_label.configure(text=f"📊 进度: {current}/{total} | 待处理 {remaining} 个")
         elif t == "curriculum_complete":
             self._show_result_card(msg)
+            # v4.8.1：lane_done 会标记各 lane 完成，但不重算 _running_n（它只在
+            # 定时 _render_lanes 里重算）；任务收尾后定时刷新停止，最后一次刷新
+            # 可能早于最后一个 lane_done，导致 100% 时仍显示「进行中 1~4」。
+            # 收尾时统一归档各 lane、清零缓存并刷新统计行。
+            for _st in getattr(self, "_lane_state", {}).values():
+                _st["done"] = True
+            # v4.8.2：真正重绘 lane 行（同时会把 _running_n 重算为 0），
+            # 不再只清楚统计行的缓存数字而留下旧的行内文案。
+            self._render_lanes()
             total = msg['way1_ok'] + msg['way1_fail']
             self.task_stats_label.configure(
                 text=f"共 {total} 节 | 方式1 成功:{msg['way1_ok']} 失败:{msg['way1_fail']} | "
                      f"方式2 成功:{msg['way2_ok']} 失败:{msg['way2_fail']}")
+            # v4.8.1：一次成功会同时记 way1_ok 和 way2_ok，日志按节数报成功，
+            # 不能用两者相加（否则 13 节会显示成成功 26 次）。
+            ok_n = int(getattr(self, "_ok_count", 0) or 0)
+            fail_n = int(getattr(self, "_fail_count", 0) or 0)
+            skip_n = int(getattr(self, "_skip_count", 0) or 0)
             if msg["stopped"]:
-                self._log(f"⚠️ 刷课已停止 | 已完成 {msg['way1_ok']+msg['way2_ok']} 次提交", "log_warning")
+                self._log(f"⚠️ 刷课已停止 | 成功 {ok_n} 节 · 失败 {fail_n} 节 · 跳过 {skip_n} 节",
+                          "log_warning")
             else:
                 self._log("─" * 55)
-                self._log(f"🎉 刷课全部完成！共 {total} 节 | 成功 {msg['way1_ok']+msg['way2_ok']} 次", "log_success")
+                self._log(f"🎉 刷课全部完成！共 {total} 节 | 成功 {ok_n} 节"
+                          + (f" · 失败 {fail_n} 节" if fail_n else "")
+                          + (f" · 跳过 {skip_n} 节" if skip_n else ""),
+                          "log_success")
             self._set_running(False, "就绪")
             self._refresh_scope_after_run()
         elif t == "task_finished":

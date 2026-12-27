@@ -348,7 +348,7 @@ def main():
        _calls.count("quota") == len(_submitted),
        {"quota": _calls.count("quota"), "submitted": len(_submitted)})
 
-    # ── S2-2：冷却真的会触发 ──
+    # ── S2-2：冷却按 v4.7.6 语义只提醒，不暂停 ──
     _calls.clear()
     _submitted.clear()
     app4 = _App(_LES, set())
@@ -356,9 +356,12 @@ def main():
     app4.cooldown_every = 1       # 每 1 节就休息，便于断言
     GG._sleep_interruptible = lambda s, sc: _calls.append("sleep")
     GG._jp_worker(app4)
-    ck("S2 cooldown_every 生效（每节后都休息）",
-       _calls.count("sleep") == len(_submitted) and len(_submitted) >= 1,
-       {"sleep": _calls.count("sleep"), "n": len(_submitted)})
+    _rest_notes = [str(x.get("text", "")) for x in app4.message_queue.msgs
+                   if x.get("type") == "log_warning" and "建议休息" in str(x.get("text", ""))]
+    ck("S2 cooldown_every 只发休息提醒，不再强制 sleep",
+       _calls.count("sleep") == 0 and len(_rest_notes) == len(_submitted)
+       and len(_submitted) >= 1 and all("仅提醒" in t for t in _rest_notes),
+       {"sleep": _calls.count("sleep"), "notes": _rest_notes, "n": len(_submitted)})
     GG._sleep_interruptible = lambda s, sc: _calls.append("sleep")
 
     # ── S2-3：平台锁定时必须停手（不能一路硬刷）──

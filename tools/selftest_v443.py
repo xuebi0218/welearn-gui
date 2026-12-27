@@ -10,10 +10,12 @@
   · lesson_cap 必须 ≥ 安全档上界 420，否则区间被截断，波动白设
 """
 import inspect
+import os
 import statistics
 import sys
 
-sys.path.insert(0, '.')
+# 自检脚本可能从仓库根目录或任意目录启动，按自身位置找 src。
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 import welearn_gui as W
 
 fails = []
@@ -32,17 +34,24 @@ def check(name, ok, detail=""):
 
 
 # 1. 版本
-check("版本号 = 4.4.3", W.APP_VERSION == "4.4.3", W.APP_VERSION)
+check("版本号不低于 4.4.3", tuple(int(x) for x in W.APP_VERSION.split(".")) >= (4, 4, 3),
+      W.APP_VERSION)
 check("DURATION_CAP 覆盖安全档上界且不超 900", 420 <= W.DURATION_CAP <= 900, str(W.DURATION_CAP))
 
-# 2. 心跳
-check("心跳上限 <= 60", W.HEARTBEAT_MAX <= 60, f"{W.HEARTBEAT_MIN}~{W.HEARTBEAT_MAX}")
+# 2. 心跳（v4.7.6 起节奏已从旧的 50~58s + 长尾改为当前常量区间；此处按现行契约校验）
+check("心跳区间合法且上限 <= 18", 1 <= W.HEARTBEAT_MIN <= W.HEARTBEAT_MAX <= 18,
+      f"{W.HEARTBEAT_MIN}~{W.HEARTBEAT_MAX}")
 gaps = [W._next_hb_gap(i) for i in range(20000)]
 med = statistics.median(gaps)
-longs = [g for g in gaps if g > 62]
-check("常态心跳中位数 50~58", 50 <= med <= 58, f"{med:.1f}")
-check("长尾占比 6%~14%", 0.06 <= len(longs) / len(gaps) <= 0.14,
-      f"{len(longs) / len(gaps):.1%}")
+check("心跳中位数落在当前常量区间内", W.HEARTBEAT_MIN <= med <= W.HEARTBEAT_MAX, f"{med:.1f}")
+check("心跳是区间内波动而不是固定值",
+      min(gaps) >= W.HEARTBEAT_MIN and max(gaps) <= W.HEARTBEAT_LONG + 3.0
+      and len(set(round(g, 3) for g in gaps)) > 100,
+      f"{min(gaps):.1f}~{max(gaps):.1f}")
+_longs = [g for g in gaps if g > W.HEARTBEAT_MAX]
+check("长尾心跳稀疏出现（约 5%~17%）",
+      0.05 <= len(_longs) / len(gaps) <= 0.17,
+      f"{len(_longs) / len(gaps):.1%}")
 
 # 3. 三档区间（这是 v4.4.3 的核心）
 presets = W.WelearnApp.PRESETS

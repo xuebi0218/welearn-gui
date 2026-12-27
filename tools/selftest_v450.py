@@ -36,7 +36,8 @@ def extract(name):
 
 print("\n【1】版本与清理")
 m = re.search(r'APP_VERSION = "([\d.]+)"', s)
-check("版本号 4.5.0", m and m.group(1) == "4.5.0", m.group(1) if m else "未找到")
+check("版本号不低于 4.5.0", m and tuple(int(x) for x in m.group(1).split(".")) >= (4, 5, 0),
+      m.group(1) if m else "未找到")
 check("旧的单元下拉已移除（无 unit_menu 引用）", "unit_menu" not in s)
 check("ttk 已导入", "import tkinter.ttk as ttk" in s)
 check("旧 _populate_unit_menu 已删除", "def _populate_unit_menu" not in s)
@@ -76,7 +77,9 @@ check("跑完自动重拉小节状态（_refresh_scope_after_run）",
       s.count("self._refresh_scope_after_run()") >= 2)
 check("开始前拦截空选", "还没勾选任何小节" in s)
 check("开始前拦截未加载", "小节列表还在读取" in s)
-check("确认框显示实际计划处理节数", "本次勾选 {len(_sel)} 个小节，将处理 {planned} 节" in s)
+check("确认框显示实际计划处理节数",
+      '_sel_desc = (f"勾选 {len(_sel)} 个"' in s
+      and '本次{_sel_desc}小节，将处理 {planned} 节' in s)
 
 print("\n【5】行为模拟（从源码抽函数单独跑）")
 ns = {}
