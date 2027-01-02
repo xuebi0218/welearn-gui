@@ -235,15 +235,17 @@ def main():
           and '解析异常' in (r.get('parse_err') or ''), (r.get('note'), calls))
 
     # ── D. et 纯阅读不误伤（能过闸门；之后 fake 网络会抛错，说明已进入下一步）──
+    # v4.8.3：startsco 的网络异常现在会被收敛为 note=transport_error（不再向上抛），
+    # 因此用「是否发出了 startsco 请求 + note 是否为传输错误」判断已通过解析闸门。
     print("\n[D] et 纯阅读保持 no_interaction，不被误杀")
     pure_read = '<et-item uuid="u"><et-preface>read only</et-preface></et-item>'
-    try:
-        _r, _calls = gate(pure_read)
-        _passed_gate = False
-        _err = "returned unexpectedly"
-    except RuntimeError as e:
-        _passed_gate = "unexpected network POST" in str(e)
-        _err = str(e)
+    _r, _calls = gate(pure_read)
+    _passed_gate = (j_ok := any(
+        c[0] == "POST" and isinstance(c[2], dict)
+        and c[2].get("action") == "startsco160928" for c in _calls
+    )) and _r.get("note") == "transport_error"
+    _err = (f"note={_r.get('note')!r} parse_err={_r.get('parse_err')!r} "
+            f"transport={_r.get('transport_kind')!r} calls={[c[0] for c in _calls]}")
     check("et 纯阅读通过解析闸门（未被标为需人工）",
           _passed_gate, _err)
     _info = G.parse_sco(pure_read)

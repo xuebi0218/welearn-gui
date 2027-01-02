@@ -411,7 +411,9 @@ print("\n[C] 源码约束")
 src = inspect.getsource(G)
 src_light = inspect.getsource(G.welearn_light_submit)
 src_worker = inspect.getsource(G._curriculum_worker)
-check("APP_VERSION == 4.8.2", G.APP_VERSION == "4.8.2", G.APP_VERSION)
+check("APP_VERSION >= 4.8.2",
+      tuple(int(x) for x in G.APP_VERSION.split(".")[:3]) >= (4, 8, 2),
+      G.APP_VERSION)
 check("writing_failed 已从轻提条件排除，仅 manual/unsupported 兜底",
       '_old_note in ("unsupported", "manual")' in src_worker
       and '("unsupported", "manual", "writing_failed")' not in src_worker, "")

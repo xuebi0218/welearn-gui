@@ -2,20 +2,21 @@
 """
 Welearn 刷课工具 GUI（CustomTkinter 桌面应用）。
 
-当前版本 v4.8.2 —— 发布前审计整改：
-  1. 旧流程确认尚未提交的 manual/unsupported 小节，改走轻量直提：
-     startsco → 真实等待并心跳 → setscoinfo（completed / progress=1 /
-     interactions=[] / 目标正确率）→ savescoinfo → 列表与 CMI 回读。
-     不生成空格占位 interaction，不伪造作答明细。
-  2. 写作批阅失败（writing_failed）可能已提交作文/批阅任务，不再用轻量直提覆盖；
-     按失败显示、计失败数，可在网页人工完成或重试。
-  3. 轻量直提在 startsco 前、等待结束写包前检查停止；进入 setscoinfo 后必须完成
-     savescoinfo，避免停止竞态产生半写状态。
-  4. CMI 回读必须读到，并同时确认 completed、progress=1、interactions=0；
-     计分节还要求 scaled 等于目标分。
-  5. worker 每个出口都保证唯一 lane_done：异常/门控早退如实记失败；轻量直提失败
-     计失败，不再混到「跳过」；停止记为未完成；完成后刷新每路状态。
-  6. 「只刷课」与「刷课并计时」共用并发/正确率设置；成功数按节数统计一次。
+当前版本 v4.8.3 —— 登录态失效 / 传输错误与“题型不支持”分离：
+  1. 会话过期或被顶掉时，平台会把接口重定向到 prelogin / FileNotFound 的 HTML。
+     旧版把 scoAddr 的 JSONDecodeError 当成 unsupported，再去走轻量直提，
+     结果写请求与列表/CMI 回读也拿不到 JSON，整批显示“回读未确认”。
+  2. 现在每个接口记录失败类别（login / verify / rate_limit / server / network /
+     empty / html / non_json 等）；门控、scoAddr、startsco 失败不再被静默放行，
+     传输失败在进入轻量直提前截断并停止后续小节，不再批量记成失败。
+  3. 账号密码登录模式下，遇到明确的登录失效会用内存中的账号密码自动重登一次：
+     多路并发只允许一路真正登录，新 Cookie 同步到所有 lane；等待心跳、轻量写包
+     前与写包后的回读可恢复；已进入写包阶段后只重登重读，绝不重发写包。
+     Cookie 登录模式（内存中不保存密码）或滑块/限流/网络异常不会自动重试，
+     会给出明确原因并停止。
+  4. 修复并发运行时旧进度行残留叠加（_ensure_lane_row 缺少 row 引用）。
+  5. 保留 v4.8.2 行为：轻量直提严格回读、写作失败不兜底、唯一 lane_done、
+     并发与正确率设置生效、成功数不重复、完成/停止后不假显示进行中。
 
 主要结构：
   · Cookie / 密码登录、课程与小节读取、平台门控检查；
@@ -60,7 +61,7 @@ def release_singleton():
 
 # ═══ 版本号：全项目唯一来源 ═══
 # 改版本只改这一行；界面、关于页、检查更新、打包脚本全部读它。
-APP_VERSION = "4.8.2"
+APP_VERSION = "4.8.3"
 VERSION_TAG = "v" + APP_VERSION
 APP_NAME_ZH = "Welearn 刷课工具"
 APP_NAME_EN = "Welearn Tool"
@@ -609,6 +610,7 @@ def welearn_get_lessons(session, cid, uid, unitidx, classid):
       现在所有异常都收敛成 None，并保留最后一次失败原因便于排查。
     """
     global _LAST_LESSONS_ERROR
+    _clear_last_issue(session, "lessons")
     try:
         resp = session.get(AJAX_STUDYSTAT_URL,
                            params={'action': 'scoLeaves', 'cid': cid, 'uid': uid,
@@ -617,16 +619,34 @@ def welearn_get_lessons(session, cid, uid, unitidx, classid):
                            timeout=20)
         body = _text(resp)
         if "异常" in body or "出错了" in body:
-            _LAST_LESSONS_ERROR = f"平台返回错误页：{body[:120]}"
+            _kind, _msg = _classify_response_issue(resp, body)
+            _set_last_issue(session, _kind, _msg, "lessons")
+            _LAST_LESSONS_ERROR = f"平台返回错误页（{_msg}）：{body[:120]}"
             return None
-        data = json.loads(body)
+        data = _last_json(body)
+        if not data:
+            _kind, _msg = _classify_response_issue(resp, body)
+            _set_last_issue(session, _kind, _msg, "lessons")
+            _LAST_LESSONS_ERROR = _msg
+            return None
+        _perm = _json_permission_issue(data)
+        if _perm:
+            _set_last_issue(session, _perm[0], _perm[1], "lessons")
+            _LAST_LESSONS_ERROR = _perm[1]
+            return None
         info = data.get('info') if isinstance(data, dict) else None
         if not isinstance(info, list):
+            _msg = f"info 不是列表：{str(data)[:120]}"
+            _set_last_issue(session, "schema", _msg, "lessons")
             _LAST_LESSONS_ERROR = f"info 不是列表：{str(data)[:120]}"
             return None
+        _clear_last_issue(session, "lessons")
         _LAST_LESSONS_ERROR = ""
         return info
     except Exception as e:
+        _kind = "network" if isinstance(e, requests.exceptions.RequestException) else "parse"
+        _msg = f"读取课时列表失败（{type(e).__name__}: {e}）"
+        _set_last_issue(session, _kind, _msg, "lessons")
         _LAST_LESSONS_ERROR = f"{type(e).__name__}: {e}"
         return None
 
@@ -685,6 +705,142 @@ def _last_json(body):
         return json.loads(body[idx:])
     except ValueError:
         return {}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# v4.8.3：区分「登录态失效 / 人机验证 / 平台故障」与「课件解析失败」
+# ═══════════════════════════════════════════════════════════════════
+# 旧版把 scoAddr 的 HTML 响应当成 JSONDecodeError，然后归入 unsupported 去走
+# 轻量直提；会话已失效时轻提的写请求和回读同样拿不到 JSON，于是整批节失败。
+# 现在每次请求都把失败类别记录到 session 上，上层据此决定：重登重试 / 停止，
+# 绝不能把登录失效当成「这节课件做不了」。
+_ISSUE_LOGIN_MSG = ("登录状态已失效（平台返回未登录/权限校验失败，"
+                    "可能在其他地方登录或登录态过期）。")
+_ISSUE_VERIFY_MSG = "平台要求完成人机验证（滑块/验证码），本工具不会自动绕过。"
+_ISSUE_RATE_MSG = "平台请求过于频繁（HTTP 429），请稍后再试。"
+_ISSUE_SERVER_MSG = "平台服务暂时异常（HTTP 5xx），请稍后再试。"
+_ISSUE_EMPTY_MSG = "平台返回了空响应，没有拿到有效 JSON。"
+_ISSUE_HTML_MSG = "平台返回了网页而不是 JSON（可能是登录页、验证页或错误页）。"
+_ISSUE_NONJSON_MSG = "平台返回了无法解析的响应（不是有效 JSON）。"
+# 这些类别说明请求没拿到可用的业务响应，上层应停止/重登；
+# ret（平台明确拒绝业务参数）、cmi_empty/cmi_data（写入后数据尚未就绪）不算传输中断。
+_TRANSPORT_ISSUE_KINDS = frozenset({
+    "login", "verify", "rate_limit", "server", "http",
+    "empty", "html", "non_json", "network", "parse",
+})
+
+
+def _issue_box(session):
+    """session 上的诊断记录（按来源分开，避免一次成功回读清掉另一路的错误）。"""
+    try:
+        box = getattr(session, "_welearn_issues", None)
+        if not isinstance(box, dict):
+            box = {}
+            setattr(session, "_welearn_issues", box)
+        return box
+    except Exception:
+        return {}
+
+
+def _set_last_issue(session, kind, message, source=""):
+    box = _issue_box(session)
+    if box is None:
+        return
+    try:
+        box[str(source or "general")] = {
+            "kind": str(kind or "unknown"),
+            "message": str(message or ""),
+            "source": str(source or "general"),
+            "at": time.time(),
+        }
+    except Exception:
+        pass
+
+
+def _clear_last_issue(session, source=None):
+    box = _issue_box(session)
+    if not box:
+        return
+    try:
+        if source is None:
+            box.clear()
+        else:
+            box.pop(str(source), None)
+    except Exception:
+        pass
+
+
+def _get_last_issue(session, source=None):
+    """取最近一条诊断；指定 source 时取该来源的一条（没有则 None）。"""
+    box = _issue_box(session)
+    if not box:
+        return None
+    try:
+        if source is not None:
+            item = box.get(str(source))
+            return dict(item) if isinstance(item, dict) else None
+        items = [v for v in box.values() if isinstance(v, dict)]
+        if not items:
+            return None
+        return dict(max(items, key=lambda x: x.get("at") or 0))
+    except Exception:
+        return None
+
+
+def _json_permission_issue(js):
+    """平台用合法 JSON 表达的「未登录 / 权限失效」。返回 (kind, message) 或 None。"""
+    if not isinstance(js, dict):
+        return None
+    ret = js.get("ret")
+    mess = str(js.get("mess") or js.get("msg") or js.get("message") or "")
+    login_words = ("未获得进行此项操作的权限", "未登录", "登录已过期", "登录已失效",
+                   "请重新登录", "会话已过期", "会话失效", "请先登录")
+    if str(ret) == "1002" or any(w in mess for w in login_words):
+        msg = _ISSUE_LOGIN_MSG + (f"平台提示：{mess}" if mess else "")
+        return "login", msg
+    return None
+
+
+def _classify_response_issue(resp, body=""):
+    """把非 JSON / 非预期响应分类。返回 (kind, 用户可读中文说明)。"""
+    try:
+        body = body if body is not None else _text(resp)
+    except Exception:
+        body = str(body or "")
+    raw = str(body or "")
+    low = raw.lower()
+    status = getattr(resp, "status_code", None)
+    url = str(getattr(resp, "url", "") or "")
+    url_low = url.lower()
+    try:
+        headers = getattr(resp, "headers", {}) or {}
+        ctype = str(headers.get("Content-Type", headers.get("content-type", "")) or "").lower()
+    except Exception:
+        ctype = ""
+    # 1) 登录态失效：prelogin 跳转脚本、SSO 登录页、错误重定向页、401
+    if ("prelogin.aspx" in low or "prelogin.aspx".replace(".", "%2e") in low
+            or "loginret=" in low or "account/login" in low or "aspxerrorpath=" in low
+            or "filenotfound.aspx" in low or "filenotfound.aspx" in url_low
+            or "sso.sflep.com" in url_low or status == 401):
+        return "login", _ISSUE_LOGIN_MSG
+    # 2) 人机验证 / 拒绝访问
+    if ("captcha" in low or "滑块" in raw or "人机验证" in raw
+            or "验证码" in raw or "checknocaptcha" in low):
+        return "verify", _ISSUE_VERIFY_MSG
+    if status == 429:
+        return "rate_limit", _ISSUE_RATE_MSG
+    if status == 403:
+        return "verify", "平台拒绝访问（HTTP 403），可能需要人机验证或账号被限制。"
+    if isinstance(status, int) and status >= 500:
+        return "server", _ISSUE_SERVER_MSG
+    if isinstance(status, int) and status >= 400:
+        return "http", f"平台返回 HTTP {status}，请求未成功。"
+    # 3) 空响应 / HTML / 非 JSON
+    if not raw.strip():
+        return "empty", _ISSUE_EMPTY_MSG
+    if "text/html" in ctype or raw.lstrip().startswith("<"):
+        return "html", _ISSUE_HTML_MSG
+    return "non_json", _ISSUE_NONJSON_MSG
 
 
 def _as_bool(v):
@@ -829,13 +985,27 @@ def welearn_sco_requirements(session, cid, uid, classid, scoid, referer=None):
                           f"?cid={cid}&classid={classid}&sco={scoid}")
     out = {"ok": False, "timelitsec": 0, "use_seconds": 0, "review": False,
            "isscored": True, "error": ""}
+    _clear_last_issue(session, "startsco")
     try:
         resp = session.post(AJAX_SCO_URL,
                             data={"action": "startsco160928", "cid": cid, "scoid": scoid,
                                   "uid": uid, "classid": classid, "tid": -1,
                                   "nocache": random.random()},
                             headers=_build_headers(referer), timeout=20)
-        js = _last_json(_text(resp))
+        body = _text(resp)
+        js = _last_json(body)
+        if not js:
+            _kind, _msg = _classify_response_issue(resp, body)
+            _set_last_issue(session, _kind, _msg, "startsco")
+            out["error"] = _msg
+            out["issue_kind"] = _kind
+            return out
+        _perm = _json_permission_issue(js)
+        if _perm:
+            _set_last_issue(session, _perm[0], _perm[1], "startsco")
+            out["error"] = _perm[1]
+            out["issue_kind"] = _perm[0]
+            return out
         out["ok"] = js.get("ret") == 0
         out["timelitsec"] = int(js.get("timelitsec") or 0)
         out["use_seconds"] = int(js.get("useSeconds") or 0)
@@ -844,8 +1014,19 @@ def welearn_sco_requirements(session, cid, uid, classid, scoid, referer=None):
         cfg = js.get("configs") or {}
         if isinstance(cfg, dict) and "isscored" in cfg:
             out["isscored"] = _as_bool(cfg.get("isscored"))
+        if not out["ok"]:
+            _ret = js.get("ret")
+            _mess = str(js.get("mess") or js.get("msg") or "")
+            out["error"] = f"ret={_ret}" + (f"，{_mess}" if _mess else "")
+            _set_last_issue(session, "ret", f"startsco160928 返回 ret={_ret}"
+                            + (f"（{_mess}）" if _mess else ""), "startsco")
+        else:
+            _clear_last_issue(session, "startsco")
     except Exception as e:
+        _set_last_issue(session, "network",
+                        f"startsco160928 请求失败（{type(e).__name__}: {e}）", "startsco")
         out["error"] = str(e)
+        out["issue_kind"] = "network"
     return out
 
 
@@ -891,7 +1072,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
               "timelitsec": 0, "verified": None, "stopped": False, "note": "",
               "reached": False, "elapsed": 0, "learned_total": 0, "capped": False,
               "base": 0, "lesson_cap_advisory": False, "platform_capped": False,
-              "platform_cap": 0}
+              "platform_cap": 0, "transport_error": False,
+              "transport_kind": "", "transport_detail": ""}
 
     # ── 0. 解析课件题目 ──
     # ★ v4.6.5：解析失败**不能再静默继续**。
@@ -905,6 +1087,13 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
         template_url, _err = welearn_get_sco_addr(session, cid, scoid)
         if not template_url:
             parse_err = f"拿不到课件地址（{_err or '未知'}）"
+            _issue = _get_last_issue(session, "scoAddr") or {}
+            if _issue and _issue.get("kind") not in ("", "ret", None):
+                # v4.8.3：scoAddr 拿到 HTML/空响应/权限异常是传输层失败，
+                # 不是「这节课件类型不支持」，不能据此走轻量直提。
+                result["transport_error"] = True
+                result["transport_kind"] = _issue.get("kind") or "network"
+                result["transport_detail"] = (_issue.get("message") or parse_err)
         else:
             # v4.7.2：用带原因的版本，能区分「平台资源 404」与「网络问题」
             html, fetch_err = _fetch_sco_template_detail(session, template_url)
@@ -913,6 +1102,20 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
                 if "不存在" in parse_err or "404" in parse_err:
                     # 平台侧资源缺失：这节我们根本拿不到题目，记录下来
                     result["courseware_missing"] = True
+                else:
+                    # 网络异常 / 401/403 / 5xx / 空页面：属于传输或会话问题
+                    result["transport_error"] = True
+                    if "网络异常" in parse_err:
+                        result["transport_kind"] = "network"
+                    elif "401" in parse_err or "403" in parse_err:
+                        result["transport_kind"] = "login" if "401" in parse_err else "verify"
+                    elif not fetch_err:
+                        result["transport_kind"] = "empty"
+                    elif "HTTP 5" in parse_err:
+                        result["transport_kind"] = "server"
+                    else:
+                        result["transport_kind"] = "http"
+                    result["transport_detail"] = parse_err
             else:
                 sco_info = parse_sco(html)
                 questions = sco_info['elements']
@@ -1016,6 +1219,18 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     result["questions"] = len(questions)
     result["parse_err"] = parse_err
 
+    # v4.8.3：传输/会话失败必须在「题型分流 → 轻量直提」之前截断。
+    # 旧版把 JSONDecodeError 归成 unsupported，会话失效后每节都被送去轻提，
+    # 轻提的回读又全是 HTML，最终刷出一整屏「回读未确认（列表未读到；cmi未读到）」。
+    if result.get("transport_error"):
+        _td = result.get("transport_detail") or parse_err or "请求未拿到有效响应"
+        result["note"] = "transport_error"
+        result["way1"] = result["way2"] = False
+        result["selfcheck"] = None
+        result["selfcheck_detail"] = f"未提交：{_td}"
+        result["parse_err"] = _td
+        return result
+
     # ── 0b. 提交闸门：在发任何 SCO 写请求之前拦截 ──
     #   旧版把这段判断放到读时长之后、setscoinfo 之前；期间已经发过
     #   startsco / setscoinfo / 心跳，平台可能已经落了 0 分或异常记录。
@@ -1068,6 +1283,21 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
     #   这就是"明明设了 3 分钟却要等很久"的真正原因。
     #   现在：用户设定的时长就是目标，`timelitsec` 只用来封顶（到点停表）。
     req = welearn_sco_requirements(session, cid, uid, classid, scoid, referer)
+    if not req.get("ok"):
+        # v4.8.3：startsco 都没成功就绝不能继续计时/提交。
+        _issue = _get_last_issue(session, "startsco") or {}
+        _td = f"startsco160928 未成功（{req.get('error') or '平台未返回 ret=0'}）"
+        if _issue.get("message") and _issue.get("message") not in _td:
+            _td += f"；{_issue.get('message')}"
+        result["transport_error"] = True
+        result["transport_kind"] = (_issue.get("kind") if _issue.get("kind") not in ("ret", None)
+                                    else (req.get("issue_kind") or "ret"))
+        result["transport_detail"] = _td
+        result["note"] = "transport_error"
+        result["selfcheck"] = None
+        result["selfcheck_detail"] = f"未提交：{_td}"
+        result["parse_err"] = _td
+        return result
     result["timelitsec"] = req["timelitsec"]
     result["isscored"] = bool(req.get("isscored", True))
     result["use_seconds"] = req["use_seconds"]
@@ -1513,7 +1743,8 @@ def welearn_curriculum_submit(session, cid, uid, classid, scoid, crate, learntim
 
 
 def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
-                         dwell=None, progress_cb=None, stop_check=None):
+                         dwell=None, progress_cb=None, stop_check=None,
+                         relogin_cb=None):
     """轻量直提兜底（v4.8.0；v4.8.2 起只用于旧流程确认“没有提交”的节）。
 
     真机验证过的最小链路（见 docs/recon/v48_probe_*.json）：
@@ -1568,9 +1799,34 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
             "learned_total": int(extra.pop("learned_total", 0)),
             "score_row": extra.pop("score_row", None),
             "cmi": extra.pop("cmi", None),
+            "transport_error": bool(extra.pop("transport_error", False)),
+            "transport_kind": str(extra.pop("transport_kind", "") or ""),
+            "transport_detail": str(extra.pop("transport_detail", "") or ""),
         }
         item.pop("_stopped_soft", None)
         return item
+
+    def _issue_info(kind, message, prefix):
+        """把底层 issue 变成「是否传输类 + 给用户看的详情」。"""
+        kind = str(kind or "")
+        message = str(message or "")
+        transport = kind in _TRANSPORT_ISSUE_KINDS
+        detail = prefix
+        if message and message not in detail:
+            detail += f"（{message}）"
+        return transport, kind if transport else "", detail
+
+    _relogin_used = False
+
+    def _try_relogin_once():
+        nonlocal _relogin_used
+        if _relogin_used or not relogin_cb:
+            return False
+        _relogin_used = True
+        try:
+            return bool(relogin_cb(getattr(session, "_welearn_session_gen", 0)))
+        except Exception:
+            return False
 
     # 用户可能在进入这里之前刚点了停止：startsco 之前先检查一遍，避免白开一轮学习会话。
     if stop_check and stop_check():
@@ -1582,10 +1838,27 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
     try:
         req = welearn_sco_requirements(session, cid, uid, classid, scoid)
     except Exception as exc:
-        return _make_result(False, "light_failed", f"startsco 异常：{exc}")
+        return _make_result(False, "light_failed", f"startsco 异常：{exc}",
+                            transport_error=True, transport_kind="network",
+                            transport_detail=f"startsco 异常：{exc}")
     if not req.get("ok"):
-        return _make_result(False, "light_failed",
-                            f"startsco 失败：{req.get('error') or '平台未返回 ok'}")
+        _issue = _get_last_issue(session, "startsco") or {}
+        _kind = _issue.get("kind") or req.get("issue_kind") or ""
+        if _kind == "login" and _try_relogin_once():
+            # 会话失效：重新登录后只重试尚未写入的 startsco，安全。
+            try:
+                req = welearn_sco_requirements(session, cid, uid, classid, scoid)
+            except Exception as exc:
+                req = {"ok": False, "error": str(exc), "issue_kind": "network"}
+            _issue = _get_last_issue(session, "startsco") or {}
+            _kind = _issue.get("kind") or req.get("issue_kind") or ""
+        if not req.get("ok"):
+            _te, _tk, _td = _issue_info(
+                _kind, _issue.get("message") or "",
+                f"startsco 失败：{req.get('error') or '平台未返回 ok'}")
+            return _make_result(False, "light_failed", _td,
+                                transport_error=_te, transport_kind=_tk,
+                                transport_detail=_td if _te else "")
 
     timelitsec = int(req.get("timelitsec") or 0)
     base_total = int(req.get("use_seconds") or 0)
@@ -1625,14 +1898,34 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
             hb_fail = 0 if hb_ok else hb_fail + 1
             last_hb = elapsed
             if hb_fail >= 3:
+                _issue = _get_last_issue(session, "heartbeat") or {}
+                if _issue.get("kind") == "login" and _try_relogin_once():
+                    # 等时长途中登录态失效：重新登录后只在同一 SCO 上补心跳；
+                    # 若补不通就交给上层终止，绝不把失败归成「不支持」。
+                    try:
+                        hb_ok = welearn_time_heartbeat(
+                            session, cid, uid, scoid, str(int(elapsed)),
+                            str(base_total + int(elapsed)), timelitsec=timelitsec,
+                            endcaltime="false")
+                    except Exception:
+                        hb_ok = False
+                    if hb_ok:
+                        hb_fail = 0
+                        continue
+                    _issue = _get_last_issue(session, "heartbeat") or _issue
                 try:
                     welearn_end_sco(session, uid)
                 except Exception:
                     pass
+                _te, _tk, _td = _issue_info(
+                    _issue.get("kind") or "", _issue.get("message") or "",
+                    "心跳连续 3 次失败，已放弃本节")
                 return _make_result(False, "light_failed",
-                                    "心跳连续 3 次失败，已放弃本节",
+                                    _td,
                                     elapsed=elapsed, base=base_total,
-                                    timelitsec=timelitsec, isscored=isscored)
+                                    timelitsec=timelitsec, isscored=isscored,
+                                    transport_error=_te, transport_kind=_tk,
+                                    transport_detail=_td if _te else "")
 
     elapsed = max(0.0, time.time() - started)
     total = base_total + int(elapsed)
@@ -1682,15 +1975,36 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
 
     def _save_packet(isend, save_total, save_endcaltime):
         """发 setscoinfo + savescoinfo160928，返回 (way1, way2, auto, raw2)。"""
+        _clear_last_issue(session, "light_save")
+
+        def _classify_save(resp, raw, action):
+            js = _last_json(raw)
+            _pm = _json_permission_issue(js)
+            if _pm:
+                _set_last_issue(session, _pm[0],
+                                f"{action}：{_pm[1]}", "light_save")
+                return
+            _kind, _msg = _classify_response_issue(resp, raw)
+            if _kind == "non_json" and js:
+                # 合法 JSON 但 ret!=0：平台明确拒绝本次写入，不是登录失效。
+                _kind = "ret"
+                _msg = f"{action} 返回 ret={js.get('ret')}"
+                _mess = str(js.get("mess") or js.get("msg") or "")
+                if _mess:
+                    _msg += f"（{_mess}）"
+            _set_last_issue(session, _kind, f"{action}：{_msg}", "light_save")
+
         resp1 = session.post(
             AJAX_SCO_URL,
             data={"action": "setscoinfo", "cid": cid, "scoid": scoid,
                   "uid": uid, "tid": "-1", "data": full_data, "isend": isend},
             headers=_build_headers(referer), timeout=20)
-        way1 = '"ret":0' in _text(resp1)
+        raw1 = _text(resp1)
+        way1 = '"ret":0' in raw1
         if not way1:
             # setscoinfo 都没被接受时，绝不能再发 savescoinfo——
             # 那样会把列表标成已完成，但 cmi 里没有这次提交的数据。
+            _classify_save(resp1, raw1, "setscoinfo")
             return False, False, False, ""
         time.sleep(0.4)
         resp2 = session.post(
@@ -1703,12 +2017,22 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
             headers=_build_headers(referer), timeout=20)
         raw2 = _text(resp2)
         way2 = '"ret":0' in raw2
+        if not way2:
+            _classify_save(resp2, raw2, "savescoinfo160928")
         auto = False
         try:
             auto = str(_last_json(raw2).get("isAutoCommit", "")).lower() == "true"
         except Exception:
             pass
         return way1, way2, auto, raw2
+
+    def _save_failed(msg, **kw):
+        _issue = _get_last_issue(session, "light_save") or {}
+        _te, _tk, _td = _issue_info(_issue.get("kind") or "",
+                                    _issue.get("message") or "", msg)
+        return _make_result(False, "light_failed", _td,
+                            transport_error=_te, transport_kind=_tk,
+                            transport_detail=_td if _te else "", **kw)
 
     try:
         reached = bool(timelitsec) and total >= timelitsec
@@ -1729,46 +2053,57 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
             way1 = way1 and way1b
             way2 = way2 and way2b
         if not way1:
-            return _make_result(False, "light_failed",
-                                "setscoinfo 未返回 ret=0",
-                                elapsed=elapsed, base=base_total, total=total,
-                                timelitsec=timelitsec, isscored=isscored,
-                                learned_total=total, auto_commit=auto_commit, way3=way3)
+            return _save_failed(
+                "setscoinfo 未返回 ret=0",
+                elapsed=elapsed, base=base_total, total=total,
+                timelitsec=timelitsec, isscored=isscored,
+                learned_total=total, auto_commit=auto_commit, way3=way3)
         if not way2:
-            return _make_result(False, "light_failed",
-                                "savescoinfo160928 未返回 ret=0",
-                                elapsed=elapsed, base=base_total, total=total,
-                                timelitsec=timelitsec, isscored=isscored,
-                                learned_total=total, auto_commit=auto_commit, way3=way3)
+            return _save_failed(
+                "savescoinfo160928 未返回 ret=0",
+                elapsed=elapsed, base=base_total, total=total,
+                timelitsec=timelitsec, isscored=isscored,
+                learned_total=total, auto_commit=auto_commit, way3=way3)
 
         # ── 4. 回读平台真实状态（列表页为准，cmi 辅助核对分数）──
         row = None
         cmi = None
         ok = False
-        for _attempt in range(4):
-            time.sleep(0.8)
-            row = welearn_read_lesson_state(
-                session, cid, uid, classid, unitidx, scoid)
-            cmi = welearn_read_cmi(session, cid, uid, scoid)
-            row_done = bool(row and row.get("done"))
-            row_crate = str((row or {}).get("crate", "") or "").strip()
-            score_ok = (not isscored) or (row_crate == str(crate))
-            # v4.8.2：列表页和 CMI 必须同时确认。CMI 读不到时重试，
-            # 重试完仍读不到就判失败，不能只凭列表的“已完成”报成功。
-            cmi_ok = False
-            if cmi is not None:
-                _cmi_done = str(cmi.get("completion", "")).lower() == "completed"
-                try:
-                    _cmi_progress = float(str(cmi.get("progress", "")).strip()) == 1.0
-                except (TypeError, ValueError):
-                    _cmi_progress = False
-                _cmi_empty = cmi.get("interactions") == 0
-                cmi_ok = _cmi_done and _cmi_progress and _cmi_empty
-                if isscored:
-                    cmi_ok = cmi_ok and (str(cmi.get("scaled", "")).strip() == str(crate))
-            if row_done and score_ok and cmi_ok:
-                ok = True
+        for _pass in range(2):
+            for _attempt in range(4):
+                time.sleep(0.8)
+                row = welearn_read_lesson_state(
+                    session, cid, uid, classid, unitidx, scoid)
+                cmi = welearn_read_cmi(session, cid, uid, scoid)
+                row_done = bool(row and row.get("done"))
+                row_crate = str((row or {}).get("crate", "") or "").strip()
+                score_ok = (not isscored) or (row_crate == str(crate))
+                # v4.8.2：列表页和 CMI 必须同时确认。CMI 读不到时重试，
+                # 重试完仍读不到就判失败，不能只凭列表的“已完成”报成功。
+                cmi_ok = False
+                if cmi is not None:
+                    _cmi_done = str(cmi.get("completion", "")).lower() == "completed"
+                    try:
+                        _cmi_progress = float(str(cmi.get("progress", "")).strip()) == 1.0
+                    except (TypeError, ValueError):
+                        _cmi_progress = False
+                    _cmi_empty = cmi.get("interactions") == 0
+                    cmi_ok = _cmi_done and _cmi_progress and _cmi_empty
+                    if isscored:
+                        cmi_ok = cmi_ok and (str(cmi.get("scaled", "")).strip() == str(crate))
+                if row_done and score_ok and cmi_ok:
+                    ok = True
+                    break
+            if ok:
                 break
+            # v4.8.3：写包已被平台接受后，若回读发现登录态失效，
+            # 只重新登录再读（绝不重发写包，避免重复写入）。
+            _ri = _get_last_issue(session, "lessons") or {}
+            _ci = _get_last_issue(session, "cmi") or {}
+            if ("login" in (_ri.get("kind"), _ci.get("kind"))
+                    and _try_relogin_once()):
+                continue
+            break
 
         learned = None
         if row:
@@ -1778,13 +2113,31 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
                         if row else "列表未读到")
             _cmi_txt = (f"cmi={cmi.get('completion')}/scaled={cmi.get('scaled')}"
                         if cmi else "cmi未读到")
+            _reasons = []
+            _te = False
+            _tk = ""
+            for _src, _label in (("lessons", "列表"), ("cmi", "CMI")):
+                _is = _get_last_issue(session, _src) or {}
+                if not _is.get("message"):
+                    continue
+                if _is.get("kind") in _TRANSPORT_ISSUE_KINDS:
+                    _te = True
+                    _tk = _tk or str(_is.get("kind") or "")
+                    _reasons.append(f"{_label}回读失败：{_is.get('message')}")
+                else:
+                    _reasons.append(f"{_label}：{_is.get('message')}")
+            _detail = f"回读未确认（{_row_txt}；{_cmi_txt}）"
+            if _reasons:
+                _detail += "｜" + "；".join(_reasons)
             return _make_result(False, "light_failed",
-                                f"回读未确认（{_row_txt}；{_cmi_txt}）",
+                                _detail,
                                 elapsed=elapsed, base=base_total, total=total,
                                 timelitsec=timelitsec, isscored=isscored,
                                 verified=learned, learned_total=total,
                                 auto_commit=auto_commit, way3=way3,
-                                score_row=row, cmi=cmi)
+                                score_row=row, cmi=cmi,
+                                transport_error=_te, transport_kind=_tk,
+                                transport_detail=_detail if _te else "")
 
         _inter_txt = ""
         if cmi is not None and cmi.get("interactions") == 0:
@@ -1801,9 +2154,17 @@ def welearn_light_submit(session, cid, uid, classid, scoid, crate, unitidx=0,
             verified=learned, learned_total=total, auto_commit=auto_commit,
             way3=way3, score_row=row, cmi=cmi)
     except Exception as exc:
-        return _make_result(False, "light_failed", f"请求异常：{exc}",
+        _issue = _get_last_issue(session, "light_save") or {}
+        _kind = _issue.get("kind") or (
+            "network" if isinstance(exc, requests.exceptions.RequestException) else "")
+        _te, _tk, _td = _issue_info(
+            _kind, _issue.get("message") or f"{type(exc).__name__}: {exc}",
+            f"请求异常：{exc}")
+        return _make_result(False, "light_failed", _td,
                             elapsed=elapsed, base=base_total, timelitsec=timelitsec,
-                            isscored=isscored, learned_total=base_total + int(elapsed))
+                            isscored=isscored, learned_total=base_total + int(elapsed),
+                            transport_error=_te, transport_kind=_tk,
+                            transport_detail=_td if _te else "")
     finally:
         try:
             welearn_end_sco(session, uid)
@@ -1854,33 +2215,64 @@ def welearn_check_gates(session, uid, cid=None):
     返回 (blocked: bool, message: str)
     """
     ref = 'https://welearn.sflep.com/student/StudyCourse.aspx'
+    _clear_last_issue(session, "gate")
+
+    def _gate_fail(kind, msg):
+        _set_last_issue(session, kind, msg, "gate")
+        return True, msg
+
+    def _gate_post(action):
+        return session.post(AJAX_SCO_URL,
+                            data={"action": action, "uid": uid,
+                                  "nocache": random.random()},
+                            headers=_build_headers(ref), timeout=15)
+
     try:
-        r = session.post(AJAX_SCO_URL,
-                         data={"action": "isPausing", "uid": uid,
-                               "nocache": random.random()},
-                         headers=_build_headers(ref), timeout=15)
-        js = _last_json(_text(r))
+        r = _gate_post("isPausing")
+        body = _text(r)
+        js = _last_json(body)
+        if not js:
+            _kind, _msg = _classify_response_issue(r, body)
+            return _gate_fail(_kind, f"未能完成平台门控检查：{_msg}已停止本节，避免继续提交。")
+        _perm = _json_permission_issue(js)
+        if _perm:
+            return _gate_fail(_perm[0], _perm[1])
+        if js.get("ret") not in (0, None):
+            _mess = str(js.get("mess") or js.get("msg") or "")
+            return _gate_fail("ret", f"平台门控检查 isPausing 返回异常（ret={js.get('ret')}"
+                              + (f"，{_mess}" if _mess else "") + "），已停止本节。")
         if _as_bool(js.get("isPausing")):
             mins = js.get("pausingMinute") or 0
             if mins:
-                return True, (f"平台判定存在刷课行为，已锁定 {mins} 分钟。"
-                              f"请先停下，过 ${mins} 分钟后再继续，否则有清空记录的风险。").replace("$", "")
-            return True, "平台已锁定今日刷课（pausingMinute=0），请明天再试。"
-    except Exception:
-        pass
+                return _gate_fail("paused", (f"平台判定存在刷课行为，已锁定 {mins} 分钟。"
+                                             f"请先停下，过 ${mins} 分钟后再继续，否则有清空记录的风险。").replace("$", ""))
+            return _gate_fail("paused", "平台已锁定今日刷课（pausingMinute=0），请明天再试。")
+    except Exception as e:
+        _msg = f"平台门控检查请求失败（{type(e).__name__}: {e}）"
+        return _gate_fail("network", f"{_msg}；无法确认账号状态，已停止本节。")
 
     try:
-        r = session.post(AJAX_SCO_URL,
-                         data={"action": "checkNoCaptcha", "uid": uid,
-                               "nocache": random.random()},
-                         headers=_build_headers(ref), timeout=15)
-        js = _last_json(_text(r))
+        r = _gate_post("checkNoCaptcha")
+        body = _text(r)
+        js = _last_json(body)
+        if not js:
+            _kind, _msg = _classify_response_issue(r, body)
+            return _gate_fail(_kind, f"未能完成平台门控检查：{_msg}已停止本节，避免继续提交。")
+        _perm = _json_permission_issue(js)
+        if _perm:
+            return _gate_fail(_perm[0], _perm[1])
+        if js.get("ret") not in (0, None):
+            _mess = str(js.get("mess") or js.get("msg") or "")
+            return _gate_fail("ret", f"平台门控检查 checkNoCaptcha 返回异常（ret={js.get('ret')}"
+                              + (f"，{_mess}" if _mess else "") + "），已停止本节。")
         if js.get("status") == 0:
-            return True, ("平台要求滑块验证（checkNoCaptcha）。脚本无法自动通过："
-                          "请用浏览器打开 welearn 手动拖一次滑块，再回来继续。")
-    except Exception:
-        pass
+            return _gate_fail("verify", ("平台要求滑块验证（checkNoCaptcha）。脚本无法自动通过："
+                                         "请用浏览器打开 welearn 手动拖一次滑块，再回来继续。"))
+    except Exception as e:
+        _msg = f"平台门控检查请求失败（{type(e).__name__}: {e}）"
+        return _gate_fail("network", f"{_msg}；无法确认账号状态，已停止本节。")
 
+    _clear_last_issue(session, "gate")
     return False, ""
 
 
@@ -1894,6 +2286,7 @@ def welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
     实测（v4.6）：ticket 恒为空串，服务端并不要求回带；隔 1s 连发也照常给秒，无限流。
     """
     out = {"ok": False, "reset": False, "seconds": 0, "ticket": "", "endcaltime": False}
+    _clear_last_issue(session, "heartbeat")
     try:
         resp = session.post(AJAX_SCO_URL,
                             data={'action': 'keepsco_with_getticket_with_updatecmitime',
@@ -1904,15 +2297,31 @@ def welearn_heartbeat_full(session, cid, uid, scoid, session_time, total_time,
                                   'nocache': random.random()},
                             headers=_build_headers('https://welearn.sflep.com/student/StudyCourse.aspx'),
                             timeout=20)
-        js = _last_json(_text(resp))
+        body = _text(resp)
+        js = _last_json(body)
+        if not js:
+            _kind, _msg = _classify_response_issue(resp, body)
+            _set_last_issue(session, _kind, _msg, "heartbeat")
+            return out
+        _perm = _json_permission_issue(js)
+        if _perm:
+            _set_last_issue(session, _perm[0], _perm[1], "heartbeat")
+            return out
         ret = js.get("ret")
         out["ok"] = (ret == 0)
         out["reset"] = (ret == 1)
         out["seconds"] = int(js.get("seconds") or 0)
         out["ticket"] = js.get("ticket") or ""
         out["endcaltime"] = _as_bool(js.get("endcaltime"))
-    except Exception:
-        pass
+        if ret == 0:
+            _clear_last_issue(session, "heartbeat")
+        else:
+            _mess = str(js.get("mess") or js.get("msg") or "")
+            _set_last_issue(session, "ret", f"心跳返回 ret={ret}"
+                            + (f"（{_mess}）" if _mess else ""), "heartbeat")
+    except Exception as e:
+        _set_last_issue(session, "network",
+                        f"心跳请求失败（{type(e).__name__}: {e}）", "heartbeat")
     return out
 
 
@@ -1967,6 +2376,7 @@ def welearn_read_cmi(session, cid, uid, scoid):
 
     返回 dict|None：{"completion":str,"progress":str,"scaled":str,"interactions":int,"total_time":str}
     """
+    _clear_last_issue(session, "cmi")
     try:
         resp = session.post(AJAX_SCO_URL,
                             data={'action': 'getscoinfo_v7', 'uid': uid, 'cid': cid,
@@ -1975,21 +2385,41 @@ def welearn_read_cmi(session, cid, uid, scoid):
                             timeout=15)
         body = _text(resp)
         if '学习数据不正确' in body:
+            _set_last_issue(session, "cmi_data", "平台返回「学习数据不正确」，CMI 尚未可用。", "cmi")
             return None
         js = _last_json(body)
+        if not js:
+            _kind, _msg = _classify_response_issue(resp, body)
+            _set_last_issue(session, _kind, _msg, "cmi")
+            return None
+        _perm = _json_permission_issue(js)
+        if _perm:
+            _set_last_issue(session, _perm[0], _perm[1], "cmi")
+            return None
         raw = js.get('comment') or ''
         if not raw:
+            _set_last_issue(session, "cmi_empty",
+                            "平台拿到了 JSON 但 comment 为空（CMI 可能尚未写入或会话异常）。", "cmi")
             return None
-        cmi = json.loads(raw).get('cmi') or {}
+        try:
+            cmi = json.loads(raw).get('cmi') or {}
+        except Exception as e:
+            _set_last_issue(session, "parse",
+                            f"平台 CMI 内的 comment 不是有效 JSON（{type(e).__name__}）。", "cmi")
+            return None
         inters = cmi.get('interactions') or []
-        return {
+        out = {
             'completion': cmi.get('completion_status', ''),
             'progress': str(cmi.get('progress_measure', '')),
             'scaled': str((cmi.get('score') or {}).get('scaled', '')),
             'interactions': len(inters) if isinstance(inters, list) else 0,
             'total_time': str(cmi.get('total_time', '')),
         }
-    except Exception:
+        _clear_last_issue(session, "cmi")
+        return out
+    except Exception as e:
+        _set_last_issue(session, "network",
+                        f"读取 CMI 请求失败（{type(e).__name__}: {e}）", "cmi")
         return None
 
 
@@ -2163,13 +2593,38 @@ def welearn_get_sco_addr(session, cid, scoid, force_type=None):
         data = {'action': 'scoAddr', 'cid': cid, 'scoid': scoid}
         if ctype:
             data['type'] = ctype
+        _clear_last_issue(session, "scoAddr")
         try:
             resp = session.post(AJAX_SCO_URL, data=data,
                                 headers=_build_headers(ref), timeout=15)
-            js = resp.json()
         except Exception as e:
-            return None, f"scoAddr 请求失败（{type(e).__name__}）"
+            _msg = f"scoAddr 请求失败（{type(e).__name__}: {e}）"
+            _set_last_issue(session, "network", _msg, "scoAddr")
+            return None, _msg
+        # v4.8.3：不再用 resp.json() 裸解析。会话被顶掉/过期时平台返回
+        # prelogin 跳转脚本或 FileNotFound.aspx 错误页（HTTP 200 HTML），
+        # 旧版只留下一个 JSONDecodeError，上层误判成“课件不支持→轻量直提”。
+        try:
+            body = _text(resp)
+        except Exception as e:
+            _msg = f"scoAddr 请求失败（读取响应失败：{type(e).__name__}: {e}）"
+            _set_last_issue(session, "network", _msg, "scoAddr")
+            return None, _msg
+        js = _last_json(body)
+        if not js:
+            _kind, _cmsg = _classify_response_issue(resp, body)
+            _msg = f"scoAddr 请求失败（{_kind}：{_cmsg}）"
+            _set_last_issue(session, _kind, _cmsg, "scoAddr")
+            return None, _msg
+        _perm = _json_permission_issue(js)
+        if _perm:
+            _set_last_issue(session, _perm[0], _perm[1], "scoAddr")
+            return None, f"scoAddr 请求失败（{_perm[1]}）"
         if js.get('ret') != 0 or 'addr' not in js:
+            _mess = str(js.get('mess') or js.get('msg') or "")
+            _set_last_issue(session, "ret",
+                            f"scoAddr 返回 ret={js.get('ret')}"
+                            + (f"（{_mess}）" if _mess else ""), "scoAddr")
             return None, f"scoAddr 返回 ret={js.get('ret')}"
         raw_path = js['addr'].split('|')[0]
         url = 'https:' + raw_path if raw_path.startswith('//') else raw_path
@@ -2178,10 +2633,13 @@ def welearn_get_sco_addr(session, cid, scoid, force_type=None):
         m = re.search(r'#/(\d+)/([\d\-]+)', url)
         if m:
             base_path = url.split('#')[0].rsplit('/', 1)[0]
+            _clear_last_issue(session, "scoAddr")
             return f"{base_path}/data/{m.group(1)}/{m.group(2)}.html", None
         # B. pagecontrol：addr 本身就是一个 html（带 query）
         if re.search(r'\.html(\?|$)', url):
+            _clear_last_issue(session, "scoAddr")
             return url, None
+        _set_last_issue(session, "parse", f"无法解析 SCO URL: {url[:120]}", "scoAddr")
         return None, f"无法解析 SCO URL: {url[:120]}"
 
     if force_type:
@@ -3606,6 +4064,107 @@ def _curriculum_worker(app):
     counters = {"way1_ok": 0, "way1_fail": 0, "way2_ok": 0, "way2_fail": 0,
                 "unsupported": 0, "manual": 0, "light_ok": 0}
 
+    # ═══════════════════════════════════════════════════════════════
+    # v4.8.3：会话失效恢复（账号密码登录模式）
+    # ═══════════════════════════════════════════════════════════════
+    # 多路并发共享同一账号。若登录态在其他地方被顶掉/过期：
+    #   1) 只允许一路真正去重新登录，其余各路等待并复用新会话；
+    #   2) 新 Cookie 同步到主会话和所有 lane session，并把代号 +1；
+    #   3) 网络失败/人机验证/Cookie 登录没有密码 → 不重登，明确报错并停手。
+    session_state = {"gen": 1, "sessions": [], "lock": threading.Lock(),
+                     "fail_gen": None, "no_cred_warned": False}
+    lane_sessions_lock = threading.Lock()
+    try:
+        setattr(app.session, "_welearn_session_gen", 1)
+    except Exception:
+        pass
+
+    def _try_relogin(seen_gen=0):
+        """线程安全地自动重登。返回 True 表示会话已刷新/别的路已刷新。"""
+        with session_state["lock"]:
+            cur_gen = session_state["gen"]
+            try:
+                seen_gen = int(seen_gen or 0)
+            except Exception:
+                seen_gen = 0
+            if cur_gen > seen_gen:
+                # 这一路失败期间，另一路已经重登成功。
+                return True
+            if session_state.get("fail_gen") == seen_gen:
+                # 同一代会话已经尝试并失败，不再让多路反复撞登录接口。
+                return False
+            uname = str(getattr(app, "login_username", "") or "")
+            pwd = str(getattr(app, "login_password", "") or "")
+            if str(getattr(app, "login_mode", "")) == "cookie" or not uname or not pwd:
+                if not session_state["no_cred_warned"]:
+                    session_state["no_cred_warned"] = True
+                    app.message_queue.put({
+                        "type": "log_error",
+                        "text": "🔐 登录状态已失效，但当前没有可用于自动重登的账号密码"
+                                "（Cookie 登录不回存密码）。请重新登录或换取新 Cookie 后再运行；"
+                                "已停止后续课程。"})
+                session_state["fail_gen"] = seen_gen
+                return False
+            app.message_queue.put({
+                "type": "log_warning",
+                "text": "🔐 登录状态已失效（可能在其他地方登录或已过期），"
+                        "正在自动重新登录并恢复会话…"})
+            tmp = requests.Session()
+            try:
+                _reset_ua_profile(tmp)
+            except Exception:
+                pass
+            try:
+                ok, result = welearn_password_login(tmp, uname, pwd)
+            except Exception as exc:
+                ok, result = False, str(exc)
+            if not ok:
+                app.message_queue.put({
+                    "type": "log_error",
+                    "text": f"🔐 自动重新登录失败：{result}"})
+                session_state["fail_gen"] = seen_gen
+                return False
+            new_gen = cur_gen + 1
+            targets = [app.session]
+            with lane_sessions_lock:
+                targets.extend(session_state["sessions"])
+            try:
+                ua = tmp.headers.get("User-Agent") or _SESSION_PROFILE[0]
+            except Exception:
+                ua = _SESSION_PROFILE[0]
+            for s in targets:
+                try:
+                    # 先清掉旧会话的 Cookie，避免失效的旧票据残留与新票据混发。
+                    s.cookies.clear()
+                except Exception:
+                    pass
+                try:
+                    s.cookies.update(tmp.cookies)
+                except Exception:
+                    try:
+                        s.cookies.update(tmp.cookies.get_dict())
+                    except Exception:
+                        pass
+                try:
+                    s.headers["User-Agent"] = ua
+                except Exception:
+                    pass
+                try:
+                    setattr(s, "_welearn_session_gen", new_gen)
+                except Exception:
+                    pass
+                try:
+                    _clear_last_issue(s)
+                except Exception:
+                    pass
+            session_state["gen"] = new_gen
+            session_state["fail_gen"] = None
+            app.message_queue.put({
+                "type": "log_success",
+                "text": f"🔐 自动重新登录成功，会话已刷新（第 {new_gen - 1} 次恢复）；"
+                        f"继续处理当前小节。"})
+            return True
+
     # v4.6：时段窗口。夜里连轴跑是"突击学习/深夜集中完成"的典型形态。
     # v4.7.6：时段只做提醒，不再拦在门口；任务仍按用户设定继续。
     _ok_win, _win_msg = in_active_window()
@@ -3711,7 +4270,26 @@ def _curriculum_worker(app):
                 count_failed_lesson()
                 return
             blocked, why = welearn_check_gates(session, uid, cid)
+            # v4.8.3：门控因登录失效被拦时，自动重登后重查一次门控。
+            # 其它门控（滑块/平台限制/网络异常）不自动重登，保持原来停手语义。
+            _gate_issue = _get_last_issue(session, "gate") if blocked else None
+            if (blocked and _gate_issue
+                    and _gate_issue.get("kind") == "login"):
+                if _try_relogin(getattr(session, "_welearn_session_gen", 0)):
+                    blocked, why = welearn_check_gates(session, uid, cid)
+                    _gate_issue = _get_last_issue(session, "gate") if blocked else None
             if blocked:
+                if (_gate_issue
+                        and _gate_issue.get("kind") in ("login", "verify",
+                                                        "rate_limit", "network",
+                                                        "server")):
+                    app.message_queue.put({
+                        "type": "log_error",
+                        "text": f'🔐 {_gate_issue.get("message") or _gate_issue.get("detail") or ""}'})
+                    app.message_queue.put({
+                        "type": "log_warning",
+                        "text": '     这不是课程题型不支持，脚本没有提交任何内容；'
+                                '为保护账号已停止后续小节。'})
                 end_reason[0] = why or "平台门控拦截"
                 app.message_queue.put({"type": "log_error", "text": f"🛑 {end_reason[0]}"})
                 app.stop_requested = True
@@ -3730,13 +4308,57 @@ def _curriculum_worker(app):
                                        "target": info["target"], "timelitsec": info["timelitsec"]})
 
             lesson_only = bool(getattr(app, "lesson_only", False))
-            r = welearn_curriculum_submit(session, cid, uid, classid, scoid, crate,
-                                          learntime=dur, stop_check=lambda: app.stop_requested,
-                                          unitidx=unit_i,
-                                          adaptive=not lesson_only,
-                                          lesson_cap=(45 if lesson_only
-                                                      else int(getattr(app, "lesson_cap", 0) or 0)),
-                                          progress_cb=_cb)
+            _relogin_tried = False
+            while True:
+                r = welearn_curriculum_submit(session, cid, uid, classid, scoid, crate,
+                                              learntime=dur, stop_check=lambda: app.stop_requested,
+                                              unitidx=unit_i,
+                                              adaptive=not lesson_only,
+                                              lesson_cap=(45 if lesson_only
+                                                          else int(getattr(app, "lesson_cap", 0) or 0)),
+                                              progress_cb=_cb)
+                # v4.8.3：提交前的会话失效（尚未写任何答题记录）→ 重登后重试一次。
+                if (r.get("transport_error") and r.get("transport_kind") == "login"
+                        and not _relogin_tried and not r.get("stopped")
+                        and not app.stop_requested):
+                    _relogin_tried = True
+                    if _try_relogin(getattr(session, "_welearn_session_gen", 0)):
+                        continue
+                break
+
+            # ★ v4.8.3：登录失效 / 滑块 / 限流 / 平台异常 是“传输层问题”，
+            #   不是题型不支持。绝不能拿它去走轻量直提，更不能继续跑到下一节。
+            if r.get("transport_error"):
+                _td = r.get("transport_detail") or r.get("parse_err") or "会话或网络异常"
+                _tk = r.get("transport_kind") or "network"
+                if _tk == "login":
+                    _thead = "登录状态失效，无法读取或提交本节"
+                elif _tk == "verify":
+                    _thead = "平台要求人机/滑块验证"
+                elif _tk == "rate_limit":
+                    _thead = "请求过于频繁被平台限流"
+                else:
+                    _thead = "访问平台时出现网络/服务异常"
+                app.message_queue.put({
+                    "type": "log_error",
+                    "text": f'  {tag_pre}✗ {loc} 未确认完成：{_thead}（{_td}）'})
+                app.message_queue.put({
+                    "type": "log_warning",
+                    "text": '     这不是课程题型不支持，脚本没有把它当作跳过；'
+                            '已停止后续小节，避免成批记录失败。'})
+                app.stop_requested = True
+                count_failed_lesson()
+                end_reason[0] = f"{_thead}：{_td}"
+                send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                           "elapsed": 0, "target": 0, "verified": None,
+                           "base": 0, "capped": False,
+                           "way1": False, "way2": False,
+                           "auto_commit": False, "selfcheck": False,
+                           "selfcheck_detail": _td, "error_text": _td,
+                           "sco_type": "", "elements": 0,
+                           "stopped": True, "unsupported": False,
+                           "manual": False})
+                return
 
             # ★ v4.8.0：旧流程明确没提交（类型不支持/需人工）时，
             #   才走“轻量直提”兜底：只写完成状态和目标正确率，不伪造作答记录。
@@ -3758,11 +4380,44 @@ def _curriculum_worker(app):
                 _lr = welearn_light_submit(
                     session, cid, uid, classid, scoid, crate,
                     unitidx=unit_i, progress_cb=_cb,
-                    stop_check=lambda: app.stop_requested)
+                    stop_check=lambda: app.stop_requested,
+                    relogin_cb=_try_relogin)
                 if _lr.get("ok") or _lr.get("stopped"):
                     r = _lr
                 else:
                     _light_failed = True
+                    if _lr.get("transport_error"):
+                        _ltd = (_lr.get("transport_detail")
+                                or _lr.get("light_detail") or "会话或网络异常")
+                        _ltk = _lr.get("transport_kind") or "network"
+                        if _ltk == "login":
+                            _lhead = "轻量直提时登录状态失效，无法确认完成"
+                        elif _ltk == "verify":
+                            _lhead = "轻量直提时平台要求人机/滑块验证"
+                        elif _ltk == "rate_limit":
+                            _lhead = "轻量直提请求过于频繁被平台限流"
+                        else:
+                            _lhead = "轻量直提时出现网络/服务异常"
+                        app.message_queue.put({
+                            "type": "log_error",
+                            "text": f'  {tag_pre}✗ {loc} 未确认完成：{_lhead}（{_ltd}）'})
+                        app.message_queue.put({
+                            "type": "log_warning",
+                            "text": '     这不是课程题型不支持，脚本没有把它当作跳过；'
+                                    '已停止后续小节，避免成批记录失败。'})
+                        app.stop_requested = True
+                        count_failed_lesson()
+                        end_reason[0] = f"{_lhead}：{_ltd}"
+                        send_lane({"type": "lane_done", "lane": lane_id, "loc": loc,
+                                   "elapsed": 0, "target": 0, "verified": None,
+                                   "base": 0, "capped": False,
+                                   "way1": False, "way2": False,
+                                   "auto_commit": False, "selfcheck": False,
+                                   "selfcheck_detail": _ltd, "error_text": _ltd,
+                                   "sco_type": "", "elements": 0,
+                                   "stopped": True, "unsupported": False,
+                                   "manual": False})
+                        return
                     app.message_queue.put({
                         "type": "log_error",
                         "text": f'  {tag_pre}轻量直提也未成功：'
@@ -4033,7 +4688,15 @@ def _curriculum_worker(app):
 
     def lane(lane_id):
         """一路独立浏览器：自己的 Session、自己的心跳节奏，抢剩余课时。"""
-        session = _clone_session(app.session)
+        # v4.8.3：在会话锁内克隆，避免复制到正在被自动重登替换的旧 Cookie。
+        with session_state["lock"]:
+            session = _clone_session(app.session)
+            try:
+                setattr(session, "_welearn_session_gen", session_state["gen"])
+            except Exception:
+                pass
+        with lane_sessions_lock:
+            session_state["sessions"].append(session)
         # v4.7.6：不再强制错峰启动/强制休息；需要放慢或休息时，由用户自行选择或人工暂停。
         done_here = 0
         while not app.stop_requested:
@@ -4916,7 +5579,10 @@ class WelearnApp:
         info = ctk.CTkLabel(row, text="", anchor="w", font=ctk.CTkFont(size=10),
                             text_color=("#94a3b8", "#5f7396"))
         info.pack(side="left", padx=(6, 0))
-        self.lane_rows[lane_id] = {"dot": dot, "name": name, "bar": bar, "pct": pct, "info": info}
+        # v4.8.3：把整行 Frame 也存进去——_on_start_task 清理旧行时要销毁整行，
+        # 之前 dict 里没有 "row"，KeyError 被吞，旧行就残留叠加成两层三路。
+        self.lane_rows[lane_id] = {"row": row, "dot": dot, "name": name,
+                                   "bar": bar, "pct": pct, "info": info}
         self._refresh_scrollregion()
         return self.lane_rows[lane_id]
 

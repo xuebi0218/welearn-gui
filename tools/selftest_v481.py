@@ -294,7 +294,9 @@ check("停止后也清零进行中", ui._running_n == 0 and (ui.stat_line.last o
 check("停止后 _render_lanes 也被调用", ui.render_calls >= 1, ui.render_calls)
 
 print("D. 版本")
-check("APP_VERSION 已是 4.8.2", G.APP_VERSION == "4.8.2", G.APP_VERSION)
+check("APP_VERSION 不低于 4.8.2",
+      tuple(int(x) for x in G.APP_VERSION.split(".")[:3]) >= (4, 8, 2),
+      G.APP_VERSION)
 
 print()
 print("=" * 60)
